@@ -1,6 +1,12 @@
-# Tuner
+<p align="center">
+  <img src="assets/logo.png" alt="Tuner Logo" width="88" />
+</p>
 
-A desktop YouTube Music player written in Rust with [iced](https://iced.rs/).
+<h1 align="center">Tuner</h1>
+
+<p align="center">
+  A desktop YouTube Music player written in Rust with <a href="https://iced.rs/">iced</a>.
+</p>
 
 ## Features
 
@@ -10,6 +16,16 @@ A desktop YouTube Music player written in Rust with [iced](https://iced.rs/).
 - Audio decoding with symphonia, output device selection, loudness normalization, crossfade, disk caching, and a spectrum visualizer
 - Media key support through MPRIS (Linux) and SMTC (Windows)
 - Pick any installed system font and one of a few accent colors
+
+## Screenshots
+
+| Home | Lyrics Panel |
+| --- | --- |
+| ![Main Player](assets/main.png) | ![Main Player with Lyrics](assets/main-with-lyrics.png) |
+
+| Fullscreen Lyrics | Sign In |
+| --- | --- |
+| ![Fullscreen Lyrics](assets/lyrics-fullscreen.png) | ![Sign In](assets/signin.png) |
 
 ## Install
 
