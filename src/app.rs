@@ -360,6 +360,7 @@ pub struct TunerApp {
     pub lyrics_loading: bool,
     pub lyrics: Option<LyricsData>,
     pub lyrics_scroll_id: Id,
+    pub settings_scroll_id: Id,
     last_scrolled_lyric: Option<usize>,
 
     // Covers & Dynamic Palette
@@ -513,6 +514,7 @@ impl TunerApp {
             lyrics_loading: false,
             lyrics: None,
             lyrics_scroll_id: Id::new("tuner_lyrics_scroll"),
+            settings_scroll_id: Id::new("tuner_settings_scroll"),
             last_scrolled_lyric: None,
             covers: HashMap::new(),
             cover_palettes: HashMap::new(),

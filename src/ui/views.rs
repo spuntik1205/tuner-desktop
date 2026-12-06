@@ -2519,6 +2519,7 @@ fn settings_view<'a>(app: &'a TunerApp, p: TunerPalette) -> Element<'a, Message>
     });
 
     scrollable(content)
+        .id(app.settings_scroll_id.clone())
         .height(Length::Fill)
         .direction(scrollable::Direction::Vertical(slim_scrollbar()))
         .style(dark_scrollable(p))
