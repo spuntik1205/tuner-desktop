@@ -590,3 +590,71 @@ pub struct YtmAccountLibrary {
     pub saved_playlists: Vec<PlaylistSummary>,
     pub history: Vec<Track>,
 }
+
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+pub const BUILD_VERSION: &str = match option_env!("TUNER_BUILD_VERSION") {
+    Some(v) if !v.is_empty() => v,
+    _ => env!("CARGO_PKG_VERSION"),
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateInfo {
+    pub version: String,
+    pub url: String,
+}
+
+pub fn parse_semver_triplet(raw: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    let core = trimmed.split(['-', '+']).next()?.trim();
+    if core.is_empty() {
+        return None;
+    }
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    Some((major, minor, patch))
+}
+
+pub fn is_newer_version(current: &str, latest: &str) -> bool {
+    match (parse_semver_triplet(current), parse_semver_triplet(latest)) {
+        (Some(cur), Some(lat)) => lat > cur,
+        _ => false,
+    }
+}
+
+pub fn github_releases_api_url(repo_url: &str) -> Option<String> {
+    let trimmed = repo_url.trim().trim_end_matches('/').trim_end_matches(".git");
+    let rest = trimmed
+        .strip_prefix("https://github.com/")
+        .or_else(|| trimmed.strip_prefix("http://github.com/"))?;
+    let mut segs = rest.split('/');
+    let owner = segs.next().filter(|s| !s.is_empty())?;
+    let repo = segs.next().filter(|s| !s.is_empty())?;
+    Some(format!(
+        "https://api.github.com/repos/{owner}/{repo}/releases/latest"
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compares_semver_versions_with_prefixes_and_metadata() {
+        assert!(is_newer_version("0.1.0", "0.1.1"));
+        assert!(is_newer_version("0.1.0+ac4c174", "v0.2.0"));
+        assert!(!is_newer_version("0.2.0", "v0.1.9"));
+        assert!(!is_newer_version("0.1.0", "v0.1.0"));
+    }
+
+    #[test]
+    fn builds_github_releases_api_url() {
+        assert_eq!(
+            github_releases_api_url("https://github.com/example/Tuner.git").as_deref(),
+            Some("https://api.github.com/repos/example/Tuner/releases/latest")
+        );
+        assert_eq!(github_releases_api_url("https://example.com/foo/bar"), None);
+    }
+}

@@ -237,6 +237,12 @@ pub enum Message {
     ClearCaches,
     ExportLibraryJson,
     ImportLibraryJson,
+    CheckForUpdates,
+    UpdateCheckResult {
+        manual: bool,
+        result: Result<Option<crate::model::UpdateInfo>, String>,
+    },
+    OpenUpdateUrl(String),
     Noop,
 }
 
@@ -354,6 +360,8 @@ pub struct TunerApp {
     pub new_playlist_name: String,
     pub cookie_draft: String,
     pub toast: Option<Toast>,
+    pub available_update: Option<crate::model::UpdateInfo>,
+    pub update_checking: bool,
 }
 
 impl Drop for TunerApp {
@@ -494,6 +502,8 @@ impl TunerApp {
             new_playlist_name: String::new(),
             cookie_draft,
             toast: None,
+            available_update: None,
+            update_checking: false,
         };
 
         let mut boot_cover_urls = Vec::new();
@@ -531,7 +541,9 @@ impl TunerApp {
             Message::BackendReady,
         );
 
-        (app, Task::batch([init_task, cover_task]))
+        let update_task = check_for_updates_task(&app.http, false);
+
+        (app, Task::batch([init_task, cover_task, update_task]))
     }
 
     pub fn title(&self) -> String {
@@ -2476,6 +2488,56 @@ impl TunerApp {
                 }
                 Task::none()
             }
+            Message::CheckForUpdates => {
+                if resolve_update_endpoint().is_none() {
+                    self.show_toast(
+                        "No update repository configured yet (set repository in Cargo.toml or TUNER_UPDATE_URL)",
+                        ToastKind::Info,
+                    );
+                    return Task::none();
+                }
+                self.update_checking = true;
+                check_for_updates_task(&self.http, true)
+            }
+            Message::UpdateCheckResult { manual, result } => {
+                self.update_checking = false;
+                match result {
+                    Ok(Some(info)) => {
+                        self.show_toast(
+                            format!(
+                                "New version v{} available (current v{})",
+                                info.version,
+                                crate::model::APP_VERSION
+                            ),
+                            ToastKind::Info,
+                        );
+                        self.available_update = Some(info);
+                    }
+                    Ok(None) => {
+                        if manual {
+                            self.show_toast(
+                                format!("You are on the latest version (v{})", crate::model::APP_VERSION),
+                                ToastKind::Info,
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        if manual {
+                            self.show_toast(
+                                format!("Update check failed: {err}"),
+                                ToastKind::Error,
+                            );
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::OpenUpdateUrl(url) => {
+                if !open_external_url(&url) {
+                    self.show_toast("Could not open browser for release URL", ToastKind::Error);
+                }
+                Task::none()
+            }
             Message::Noop => Task::none(),
         }
     }
@@ -2954,6 +3016,76 @@ fn run_auth_window_subprocess(flag: &str) -> Result<Option<String>, String> {
     }
 
     Ok(None)
+}
+
+fn resolve_update_endpoint() -> Option<String> {
+    if let Ok(url) = std::env::var("TUNER_UPDATE_URL") {
+        let trimmed = url.trim();
+        if !trimmed.is_empty() {
+            return crate::model::github_releases_api_url(trimmed)
+                .or_else(|| Some(trimmed.to_string()));
+        }
+    }
+    if let Some(url) = option_env!("TUNER_UPDATE_URL") {
+        let trimmed = url.trim();
+        if !trimmed.is_empty() {
+            return crate::model::github_releases_api_url(trimmed)
+                .or_else(|| Some(trimmed.to_string()));
+        }
+    }
+    if let Some(repo) = option_env!("CARGO_PKG_REPOSITORY") {
+        if !repo.trim().is_empty() {
+            if let Some(api) = crate::model::github_releases_api_url(repo) {
+                return Some(api);
+            }
+        }
+    }
+    None
+}
+
+fn check_for_updates_task(http: &reqwest::Client, manual: bool) -> Task<Message> {
+    let Some(endpoint) = resolve_update_endpoint() else {
+        return Task::none();
+    };
+    let client = http.clone();
+    Task::perform(
+        async move {
+            let resp = client
+                .get(&endpoint)
+                .header(
+                    reqwest::header::USER_AGENT,
+                    format!("Tuner/{}", crate::model::APP_VERSION),
+                )
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
+            if !resp.status().is_success() {
+                return Err(format!("HTTP {}", resp.status().as_u16()));
+            }
+            let json: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+            let raw_tag = json
+                .get("tag_name")
+                .or_else(|| json.get("version"))
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "missing tag_name/version in release response".to_string())?;
+            let clean_ver = raw_tag.trim().trim_start_matches(['v', 'V']).to_string();
+            if crate::model::is_newer_version(crate::model::APP_VERSION, &clean_ver) {
+                let url = json
+                    .get("html_url")
+                    .or_else(|| json.get("url"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&endpoint)
+                    .to_string();
+                Ok(Some(crate::model::UpdateInfo {
+                    version: clean_ver,
+                    url,
+                }))
+            } else {
+                Ok(None)
+            }
+        },
+        move |result| Message::UpdateCheckResult { manual, result },
+    )
 }
 
 fn open_external_url(url: &str) -> bool {

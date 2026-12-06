@@ -2433,6 +2433,46 @@ fn settings_view<'a>(app: &'a TunerApp, p: TunerPalette) -> Element<'a, Message>
                 .into(),
                 p,
             ),
+            setting_row(
+                "Version & Updates",
+                &match &app.available_update {
+                    Some(upd) => format!(
+                        "Current build: v{} · New version v{} available",
+                        crate::model::BUILD_VERSION,
+                        upd.version
+                    ),
+                    None => format!("Current build: v{}", crate::model::BUILD_VERSION),
+                },
+                {
+                    let mut actions = row![].spacing(8).align_y(Alignment::Center);
+                    if let Some(upd) = &app.available_update {
+                        actions = actions.push(
+                            button(
+                                text(format!("Update v{}", upd.version))
+                                    .font(p.font)
+                                    .size(12)
+                                    .color(p.accent_fg),
+                            )
+                            .on_press(Message::OpenUpdateUrl(upd.url.clone()))
+                            .padding([7, 12])
+                            .style(accent_button(p, 8.0)),
+                        );
+                    }
+                    let check_label = if app.update_checking {
+                        "Checking…"
+                    } else {
+                        "Check for Updates"
+                    };
+                    actions = actions.push(
+                        button(text(check_label).font(p.font).size(12))
+                            .on_press(Message::CheckForUpdates)
+                            .padding([7, 12])
+                            .style(hero_glass_button(p, false, 8.0)),
+                    );
+                    actions.into()
+                },
+                p,
+            ),
             text("Shortcuts: Space Play/Pause · ←/→ Seek ±5s · ↑/↓ Volume · M Mute · L Lyrics · Q Queue · Ctrl+K Search").font(p.font)
                 .size(12)
                 .color(p.text_muted),

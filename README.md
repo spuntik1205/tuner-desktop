@@ -1,6 +1,6 @@
 # Tuner
 
-A native, pure-Rust desktop YouTube Music player with synced LRCLIB lyrics, Material 3 styling, and low-overhead GPU rendering built with [`iced`](https://iced.rs/).
+A native, pure-Rust desktop YouTube Music player with synced LRCLIB lyrics and low-overhead GPU rendering built with [`iced`](https://iced.rs/).
 
 ## Features
 
@@ -22,7 +22,25 @@ A native, pure-Rust desktop YouTube Music player with synced LRCLIB lyrics, Mate
 - **API & Auth**: `innertube-rs 0.12.1`, `wry 0.58.2`, `tao 0.38.0`, `reqwest 0.12`
 - **Media Keys**: `souvlaki 0.9.3`
 
-## Building & Running
+## Installing on Your Native Platform
+
+### Linux / macOS
+
+```bash
+./install.sh
+```
+
+Builds Tuner natively in release mode, embeds the build version (`Cargo.toml` version + git short SHA, or `--version X.Y.Z`), and installs the binary (`~/.local/bin/tuner`), icon, and desktop entry (`~/.local/share/applications/tuner.desktop` on Linux or `~/Applications/Tuner.app` on macOS).
+
+### Windows (PowerShell)
+
+```powershell
+.\install.ps1
+```
+
+Builds Tuner natively in release mode, embeds the build version, installs `tuner.exe` to `%LOCALAPPDATA%\Programs\Tuner`, adds it to your User `PATH`, and creates a Start Menu shortcut.
+
+## Building & Running Manually
 
 ### Linux
 
