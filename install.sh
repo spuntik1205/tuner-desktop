@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$ROOT_DIR"
 
-CRATE_VERSION="$(sed -nE 's/^version\s*=\s*"([^"]+)"/\1/p' Cargo.toml | head -n1)"
+CRATE_VERSION="$(sed -nE 's/^version[[:space:]]*=[[:space:]]*"([^"]+)"/\1/p' Cargo.toml | head -n1)"
 if [[ -z "$CRATE_VERSION" ]]; then
     echo "Error: could not read version from Cargo.toml" >&2
     exit 1
@@ -44,11 +44,50 @@ EOF
     esac
 done
 
+OS="$(uname -s)"
+
+if ! command -v cargo >/dev/null 2>&1; then
+    echo "Error: 'cargo' (Rust toolchain) is not installed or not in your PATH." >&2
+    case "$OS" in
+        Darwin)
+            if command -v brew >/dev/null 2>&1; then
+                echo "Install it via Homebrew with:" >&2
+                echo "  brew install rust" >&2
+            else
+                echo "Install Homebrew first (https://brew.sh), then run:" >&2
+                echo "  brew install rust" >&2
+            fi
+            ;;
+        Linux)
+            if command -v apt-get >/dev/null 2>&1; then
+                echo "Install it with: sudo apt update && sudo apt install -y cargo rustc" >&2
+            elif command -v dnf >/dev/null 2>&1; then
+                echo "Install it with: sudo dnf install -y cargo rust" >&2
+            elif command -v pacman >/dev/null 2>&1; then
+                echo "Install it with: sudo pacman -S --needed rust" >&2
+            elif command -v zypper >/dev/null 2>&1; then
+                echo "Install it with: sudo zypper install -y cargo rust" >&2
+            elif command -v apk >/dev/null 2>&1; then
+                echo "Install it with: sudo apk add cargo rust" >&2
+            elif command -v xbps-install >/dev/null 2>&1; then
+                echo "Install it with: sudo xbps-install -S rust cargo" >&2
+            elif command -v emerge >/dev/null 2>&1; then
+                echo "Install it with: sudo emerge --ask dev-lang/rust" >&2
+            else
+                echo "Install Rust via your distribution's package manager or rustup (https://rustup.rs)." >&2
+            fi
+            ;;
+        *)
+            echo "Install Rust via your system package manager or rustup (https://rustup.rs)." >&2
+            ;;
+    esac
+    exit 1
+fi
+
 export TUNER_BUILD_VERSION="$BUILD_VERSION"
 echo "Building Tuner v${BUILD_VERSION}..."
 cargo build --release
 
-OS="$(uname -s)"
 BIN_DIR="${PREFIX}/bin"
 mkdir -p "$BIN_DIR"
 
@@ -86,10 +125,22 @@ EOF
         install -m 755 "target/release/tuner" "$BIN_PATH"
 
         APP_BUNDLE="$HOME/Applications/Tuner.app"
-        mkdir -p "${APP_BUNDLE}/Contents/MacOS" "${APP_BUNDLE}/Contents/Resources"
+        RESOURCES_DIR="${APP_BUNDLE}/Contents/Resources"
+        mkdir -p "${APP_BUNDLE}/Contents/MacOS" "$RESOURCES_DIR"
         cp "target/release/tuner" "${APP_BUNDLE}/Contents/MacOS/tuner"
         chmod +x "${APP_BUNDLE}/Contents/MacOS/tuner"
-        cp "assets/logo.png" "${APP_BUNDLE}/Contents/Resources/logo.png"
+
+        if command -v sips >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1 && [[ -f "assets/logo.png" ]]; then
+            TMP_ICONSET="$(mktemp -d)/Tuner.iconset"
+            mkdir -p "$TMP_ICONSET"
+            for size in 16 32 128 256 512; do
+                sips -z "$size" "$size" "assets/logo.png" --out "${TMP_ICONSET}/icon_${size}x${size}.png" >/dev/null
+                double=$((size * 2))
+                sips -z "$double" "$double" "assets/logo.png" --out "${TMP_ICONSET}/icon_${size}x${size}@2x.png" >/dev/null
+            done
+            iconutil -c icns "$TMP_ICONSET" -o "${RESOURCES_DIR}/Tuner.icns"
+            rm -rf "$(dirname "$TMP_ICONSET")"
+        fi
 
         cat > "${APP_BUNDLE}/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -104,6 +155,8 @@ EOF
     <string>dev.tuner.player</string>
     <key>CFBundleExecutable</key>
     <string>tuner</string>
+    <key>CFBundleIconFile</key>
+    <string>Tuner</string>
     <key>CFBundleShortVersionString</key>
     <string>${CRATE_VERSION}</string>
     <key>CFBundleVersion</key>
@@ -113,6 +166,7 @@ EOF
 </dict>
 </plist>
 EOF
+        touch "$APP_BUNDLE"
         echo "Installed Tuner v${BUILD_VERSION} to ${BIN_PATH} and ${APP_BUNDLE}"
         ;;
     *)
