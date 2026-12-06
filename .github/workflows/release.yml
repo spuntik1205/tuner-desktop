@@ -1,0 +1,62 @@
+name: Release macOS Builds
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to attach macOS binaries to"
+        required: true
+        default: "v1.0.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    name: Build macOS (${{ matrix.target }})
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            asset: tuner-macos-arm64
+          - target: x86_64-apple-darwin
+            asset: tuner-macos-x86_64
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build release binary
+        env:
+          TAG_NAME: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          SHORT_SHA="${GITHUB_SHA::7}"
+          CLEAN_VER="${TAG_NAME#v}"
+          export TUNER_BUILD_VERSION="${CLEAN_VER}+${SHORT_SHA}"
+          cargo build --release --target "${{ matrix.target }}"
+          cp "target/${{ matrix.target }}/release/tuner" "${{ matrix.asset }}"
+
+      - name: Upload asset to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          if ! gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release create "$TAG_NAME" --title "Version ${TAG_NAME#v}" --notes "Release ${TAG_NAME}"
+          fi
+          gh release upload "$TAG_NAME" "${{ matrix.asset }}" --clobber
