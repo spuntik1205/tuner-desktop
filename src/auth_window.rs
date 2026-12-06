@@ -175,15 +175,50 @@ fn try_capture_cookie_header(webview: &wry::WebView) -> Option<String> {
     }
 
     let mut cookies = BTreeMap::<String, String>::new();
-    // Query www.youtube.com first, then music.youtube.com so host-specific
-    // cookies override broader domain entries when names match.
-    for target in ["https://www.youtube.com/", "https://music.youtube.com/"] {
-        if let Ok(list) = webview.cookies_for_url(target) {
-            for c in list {
-                let name = c.name().trim();
-                let value = c.value().trim();
-                if !name.is_empty() && !value.is_empty() {
-                    cookies.insert(name.to_string(), value.to_string());
+
+    // Note: On macOS WKWebView, `wry::WebView::cookies_for_url` performs an exact
+    // `cookie.domain() == url.domain()` check and drops `.youtube.com` cookies.
+    // Reading `webview.cookies()` and matching `youtube.com` subdomains captures
+    // `SAPISID`, `__Secure-3PAPISID`, and `SID` reliably across all platforms.
+    if let Ok(all) = webview.cookies() {
+        let mut scoped: Vec<(u8, String, String)> = Vec::new();
+        for c in all {
+            let domain = c
+                .domain()
+                .unwrap_or_default()
+                .trim()
+                .trim_start_matches('.')
+                .to_ascii_lowercase();
+            let priority = if domain == "music.youtube.com" {
+                2
+            } else if domain == "www.youtube.com" {
+                1
+            } else if domain == "youtube.com" || domain.ends_with(".youtube.com") {
+                0
+            } else {
+                continue;
+            };
+            let name = c.name().trim();
+            let value = c.value().trim();
+            if !name.is_empty() && !value.is_empty() {
+                scoped.push((priority, name.to_string(), value.to_string()));
+            }
+        }
+        scoped.sort_by_key(|(prio, _, _)| *prio);
+        for (_, name, value) in scoped {
+            cookies.insert(name, value);
+        }
+    }
+
+    if cookies.is_empty() {
+        for target in ["https://www.youtube.com/", "https://music.youtube.com/"] {
+            if let Ok(list) = webview.cookies_for_url(target) {
+                for c in list {
+                    let name = c.name().trim();
+                    let value = c.value().trim();
+                    if !name.is_empty() && !value.is_empty() {
+                        cookies.insert(name.to_string(), value.to_string());
+                    }
                 }
             }
         }
