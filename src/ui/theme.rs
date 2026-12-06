@@ -626,6 +626,14 @@ pub fn buffer_progress_bar(p: TunerPalette) -> impl Fn(&Theme) -> progress_bar::
     .tap_bg(p)
 }
 
+pub fn accent_progress_bar(p: TunerPalette) -> impl Fn(&Theme) -> progress_bar::Style {
+    move |_| progress_bar::Style {
+        background: Background::Color(Color::from_rgba8(255, 255, 255, 0.12)),
+        bar: Background::Color(p.accent),
+        border: border::rounded(999.0),
+    }
+}
+
 trait ProgressStyleExt {
     fn tap_bg(self, p: TunerPalette) -> Self;
 }

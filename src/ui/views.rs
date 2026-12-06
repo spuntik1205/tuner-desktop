@@ -7,7 +7,7 @@ use crate::model::{
 use crate::ui::canvas::{AmbientBackdrop, AnimatedToggle, SpectrumVisualizer};
 use crate::ui::icons;
 use crate::ui::theme::{
-    accent_button, card_button, chip_button,
+    accent_button, accent_progress_bar, card_button, chip_button,
     dark_pick_list, dark_pick_list_menu, dark_scrollable, drawer_container, elevated_panel, explicit_badge,
     ghost_button, hero_glass_button, list_panel, notch_container, pill_badge,
     player_bar_container, rail_button, search_input, sheet_container, solid_pill_button,
@@ -16,7 +16,7 @@ use crate::ui::theme::{
 use iced::font::{Font, Weight};
 use iced::widget::mouse_area;
 use iced::widget::{
-    button, canvas, column, container, image, pick_list, rich_text, row, rule,
+    button, canvas, column, container, image, pick_list, progress_bar, rich_text, row, rule,
     scrollable, slider, space, span, stack, text, text_input,
 };
 use iced::{Alignment, Background, Border, Color, ContentFit, Element, Length, Padding};
@@ -2438,6 +2438,17 @@ fn settings_view<'a>(app: &'a TunerApp, p: TunerPalette) -> Element<'a, Message>
                 p,
             ),
             setting_row(
+                "Check for Updates on Startup",
+                "Automatically prompt when a new Tuner version is released",
+                animated_toggler(
+                    app.settings.auto_check_updates,
+                    app.toggle_anims[ToggleKey::AutoUpdateCheck as usize],
+                    p,
+                    Message::ToggleAutoUpdateCheck,
+                ),
+                p,
+            ),
+            setting_row(
                 "Version & Updates",
                 &match &app.available_update {
                     Some(upd) => format!(
@@ -2452,12 +2463,12 @@ fn settings_view<'a>(app: &'a TunerApp, p: TunerPalette) -> Element<'a, Message>
                     if let Some(upd) = &app.available_update {
                         actions = actions.push(
                             button(
-                                text(format!("Update v{}", upd.version))
+                                text(format!("Download v{}", upd.version))
                                     .font(p.font)
                                     .size(12)
                                     .color(p.accent_fg),
                             )
-                            .on_press(Message::OpenUpdateUrl(upd.url.clone()))
+                            .on_press(Message::StartUpdateDownload)
                             .padding([7, 12])
                             .style(accent_button(p, 8.0)),
                         );
@@ -3536,6 +3547,146 @@ pub fn add_to_playlist_modal<'a>(
             ..Default::default()
         })
         .into()
+}
+
+pub fn update_modal<'a>(
+    app: &'a TunerApp,
+    p: TunerPalette,
+    upd: &'a crate::model::UpdateInfo,
+) -> Element<'a, Message> {
+    let mut body = column![
+        row![
+            text(format!("Update Available — v{}", upd.version))
+                .size(18)
+                .font(Font {
+                    weight: Weight::Bold,
+                    ..p.font
+                })
+                .color(p.text_primary),
+            space::horizontal(),
+            button(icons::icon(icons::CLOSE, 15.0, p.text_secondary))
+                .on_press_maybe((!app.update_installing).then_some(Message::DismissUpdatePrompt))
+                .padding(6)
+                .style(ghost_button(p, false)),
+        ]
+        .align_y(Alignment::Center),
+        text(format!(
+            "Current build: v{}  →  New version: v{}",
+            crate::model::BUILD_VERSION,
+            upd.version
+        ))
+        .font(p.font)
+        .size(13)
+        .color(p.text_secondary),
+    ]
+    .spacing(12);
+
+    if app.update_installing || app.update_finished {
+        let pct = (app.update_progress * 100.0).round() as u32;
+        let status_label = if app.update_status_text.is_empty() {
+            "Updating…".to_string()
+        } else {
+            app.update_status_text.clone()
+        };
+        body = body.push(
+            column![
+                progress_bar(0.0..=1.0, app.update_progress)
+                    .girth(8)
+                    .style(accent_progress_bar(p)),
+                row![
+                    text(status_label)
+                        .font(p.font)
+                        .size(12)
+                        .color(p.text_secondary)
+                        .width(Length::Fill),
+                    text(format!("{pct}%"))
+                        .font(p.font)
+                        .size(12)
+                        .color(p.accent),
+                ]
+                .align_y(Alignment::Center),
+            ]
+            .spacing(6),
+        );
+    }
+
+    if let Some(err) = &app.update_error {
+        body = body.push(
+            container(
+                text(err.clone())
+                    .font(p.font)
+                    .size(12)
+                    .color(Color::from_rgb8(255, 180, 188)),
+            )
+            .padding(10)
+            .width(Length::Fill)
+            .style(surface_panel(p, 8.0)),
+        );
+    }
+
+    let actions: Element<'a, Message> = if app.update_finished {
+        row![
+            space::horizontal(),
+            button(text("Later").font(p.font).size(12))
+                .on_press(Message::DismissUpdatePrompt)
+                .padding([8, 14])
+                .style(hero_glass_button(p, false, 8.0)),
+            button(text("Restart Tuner").font(p.font).size(12).color(p.accent_fg))
+                .on_press(Message::RestartApp)
+                .padding([8, 16])
+                .style(accent_button(p, 8.0)),
+        ]
+        .spacing(8)
+        .into()
+    } else if app.update_installing {
+        row![
+            text("Downloading and compiling update…")
+                .font(p.font)
+                .size(12)
+                .color(p.text_muted),
+        ]
+        .into()
+    } else {
+        row![
+            button(text("Remind me in 3 days").font(p.font).size(12))
+                .on_press(Message::RemindUpdateLater)
+                .padding([8, 12])
+                .style(hero_glass_button(p, false, 8.0)),
+            space::horizontal(),
+            button(text("Release Notes").font(p.font).size(12))
+                .on_press(Message::OpenUpdateUrl(upd.url.clone()))
+                .padding([8, 12])
+                .style(hero_glass_button(p, false, 8.0)),
+            button(text("Download").font(p.font).size(12).color(p.accent_fg))
+                .on_press(Message::StartUpdateDownload)
+                .padding([8, 16])
+                .style(accent_button(p, 8.0)),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .into()
+    };
+
+    body = body.push(actions);
+
+    let modal_box = container(body)
+        .width(460)
+        .padding(22)
+        .style(elevated_panel(p, 16.0));
+
+    mouse_area(
+        container(modal_box)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .style(|_| container::Style {
+                background: Some(Background::Color(Color::from_rgba8(0, 0, 0, 0.70))),
+                ..Default::default()
+            }),
+    )
+    .on_press(Message::Noop)
+    .into()
 }
 
 fn section_heading<'a>(title: &str, p: TunerPalette) -> Element<'a, Message> {

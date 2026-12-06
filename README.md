@@ -43,6 +43,13 @@ Windows (PowerShell):
 
 Both scripts build a release binary and install it for the current user. On Linux and macOS it goes to `~/.local/bin/tuner`, plus a desktop entry or app bundle. On Windows it goes to `%LOCALAPPDATA%\Programs\Tuner`, gets added to your `PATH`, and gets a Start Menu shortcut (`install.ps1` also installs Rust via `rustup` if missing).
 
+## Update
+
+Tuner automatically checks GitHub Releases on startup (can be disabled in **Settings → Check for Updates on Startup**) and lets you download and install updates in-app with a progress bar, or you can run the update script directly:
+
+- Linux / macOS: `./update.sh`
+- Windows (PowerShell): `.\update.ps1`
+
 ## Uninstall
 
 Linux / macOS:

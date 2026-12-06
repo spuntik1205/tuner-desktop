@@ -244,6 +244,16 @@ pub enum Message {
         manual: bool,
         result: Result<Option<crate::model::UpdateInfo>, String>,
     },
+    ToggleAutoUpdateCheck(bool),
+    StartUpdateDownload,
+    UpdateProgress {
+        progress: f32,
+        status: String,
+    },
+    UpdateFinished(Result<(), String>),
+    RemindUpdateLater,
+    DismissUpdatePrompt,
+    RestartApp,
     OpenUpdateUrl(String),
     Noop,
 }
@@ -257,9 +267,10 @@ pub enum ToggleKey {
     LyricsAutoScroll = 4,
     AmbientBackdrop = 5,
     Visualizer = 6,
+    AutoUpdateCheck = 7,
 }
 
-pub const TOGGLE_COUNT: usize = 7;
+pub const TOGGLE_COUNT: usize = 8;
 
 pub struct TunerApp {
     pub paths: AppPaths,
@@ -364,6 +375,12 @@ pub struct TunerApp {
     pub toast: Option<Toast>,
     pub available_update: Option<crate::model::UpdateInfo>,
     pub update_checking: bool,
+    pub update_prompt_open: bool,
+    pub update_installing: bool,
+    pub update_finished: bool,
+    pub update_progress: f32,
+    pub update_status_text: String,
+    pub update_error: Option<String>,
 }
 
 impl Drop for TunerApp {
@@ -410,6 +427,7 @@ impl TunerApp {
             if settings.lyrics_auto_scroll { 1.0 } else { 0.0 },
             if settings.ambient_backdrop { 1.0 } else { 0.0 },
             if settings.visualizer_enabled { 1.0 } else { 0.0 },
+            if settings.auto_check_updates { 1.0 } else { 0.0 },
         ];
 
         let mut app = Self {
@@ -506,6 +524,12 @@ impl TunerApp {
             toast: None,
             available_update: None,
             update_checking: false,
+            update_prompt_open: false,
+            update_installing: false,
+            update_finished: false,
+            update_progress: 0.0,
+            update_status_text: String::new(),
+            update_error: None,
         };
 
         let mut boot_cover_urls = Vec::new();
@@ -543,7 +567,15 @@ impl TunerApp {
             Message::BackendReady,
         );
 
-        let update_task = check_for_updates_task(&app.http, false);
+        let should_startup_check = settings.auto_check_updates
+            && settings
+                .update_remind_after_ts
+                .is_none_or(|ts| chrono::Utc::now().timestamp() >= ts);
+        let update_task = if should_startup_check {
+            check_for_updates_task(&app.http, false)
+        } else {
+            Task::none()
+        };
 
         (app, Task::batch([init_task, cover_task, update_task]))
     }
@@ -585,6 +617,7 @@ impl TunerApp {
             if self.settings.lyrics_auto_scroll { 1.0 } else { 0.0 },
             if self.settings.ambient_backdrop { 1.0 } else { 0.0 },
             if self.settings.visualizer_enabled { 1.0 } else { 0.0 },
+            if self.settings.auto_check_updates { 1.0 } else { 0.0 },
         ]
     }
 
@@ -2455,6 +2488,14 @@ impl TunerApp {
                 let _ = save_settings(&self.paths, &self.settings);
                 Task::none()
             }
+            Message::ToggleAutoUpdateCheck(v) => {
+                self.settings.auto_check_updates = v;
+                if v {
+                    self.settings.update_remind_after_ts = None;
+                }
+                let _ = save_settings(&self.paths, &self.settings);
+                Task::none()
+            }
             Message::SetChartCountry(cc) => {
                 self.settings.chart_country = cc;
                 let _ = save_settings(&self.paths, &self.settings);
@@ -2524,15 +2565,12 @@ impl TunerApp {
                 self.update_checking = false;
                 match result {
                     Ok(Some(info)) => {
-                        self.show_toast(
-                            format!(
-                                "New version v{} available (current v{})",
-                                info.version,
-                                crate::model::APP_VERSION
-                            ),
-                            ToastKind::Info,
-                        );
                         self.available_update = Some(info);
+                        self.update_prompt_open = true;
+                        self.update_finished = false;
+                        self.update_error = None;
+                        self.update_progress = 0.0;
+                        self.update_status_text.clear();
                     }
                     Ok(None) => {
                         if manual {
@@ -2552,6 +2590,64 @@ impl TunerApp {
                     }
                 }
                 Task::none()
+            }
+            Message::StartUpdateDownload => {
+                if self.update_installing {
+                    return Task::none();
+                }
+                self.update_installing = true;
+                self.update_finished = false;
+                self.update_error = None;
+                self.update_progress = 0.04;
+                self.update_status_text = "Starting update script…".to_string();
+                let tag = self
+                    .available_update
+                    .as_ref()
+                    .map(|u| format!("v{}", u.version.trim_start_matches('v')));
+                run_update_script_task(tag, self.paths.cache_dir.clone())
+            }
+            Message::UpdateProgress { progress, status } => {
+                self.update_progress = progress.clamp(0.0, 1.0);
+                if !status.is_empty() {
+                    self.update_status_text = status;
+                }
+                Task::none()
+            }
+            Message::UpdateFinished(res) => {
+                self.update_installing = false;
+                match res {
+                    Ok(()) => {
+                        self.update_progress = 1.0;
+                        self.update_finished = true;
+                        self.update_status_text = "Update installed! Restart Tuner to apply.".to_string();
+                    }
+                    Err(err) => {
+                        self.update_error = Some(err);
+                    }
+                }
+                Task::none()
+            }
+            Message::RemindUpdateLater => {
+                self.settings.update_remind_after_ts =
+                    Some(chrono::Utc::now().timestamp() + 3 * 86_400);
+                let _ = save_settings(&self.paths, &self.settings);
+                self.update_prompt_open = false;
+                self.show_toast("We'll remind you about this update in 3 days", ToastKind::Info);
+                Task::none()
+            }
+            Message::DismissUpdatePrompt => {
+                if !self.update_installing {
+                    self.update_prompt_open = false;
+                }
+                Task::none()
+            }
+            Message::RestartApp => {
+                if relaunch_installed_app() {
+                    iced::exit()
+                } else {
+                    self.show_toast("Please close and reopen Tuner manually.", ToastKind::Info);
+                    Task::none()
+                }
             }
             Message::OpenUpdateUrl(url) => {
                 if !open_external_url(&url) {
@@ -2582,6 +2678,20 @@ impl TunerApp {
         let root_content = if self.auth_state == AuthState::Authenticated {
             if let Some(track) = &self.add_to_playlist_modal {
                 let modal = views::add_to_playlist_modal(self, palette, track);
+                stack![backdrop, foreground, modal]
+            } else if self.update_prompt_open {
+                if let Some(upd) = &self.available_update {
+                    let modal = views::update_modal(self, palette, upd);
+                    stack![backdrop, foreground, modal]
+                } else {
+                    stack![backdrop, foreground]
+                }
+            } else {
+                stack![backdrop, foreground]
+            }
+        } else if self.update_prompt_open {
+            if let Some(upd) = &self.available_update {
+                let modal = views::update_modal(self, palette, upd);
                 stack![backdrop, foreground, modal]
             } else {
                 stack![backdrop, foreground]
@@ -3110,6 +3220,193 @@ fn check_for_updates_task(http: &reqwest::Client, manual: bool) -> Task<Message>
         },
         move |result| Message::UpdateCheckResult { manual, result },
     )
+}
+
+fn run_update_script_task(tag: Option<String>, cache_dir: std::path::PathBuf) -> Task<Message> {
+    Task::stream(iced::stream::channel(64, async move |mut out| {
+        use iced::futures::sink::SinkExt;
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        use tokio::process::Command;
+
+        let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+
+        #[cfg(not(target_os = "windows"))]
+        let mut cmd = {
+            let repo_script = manifest_dir.join("update.sh");
+            let script_path = if manifest_dir.join(".git").exists() && repo_script.exists() {
+                repo_script
+            } else {
+                let _ = std::fs::create_dir_all(&cache_dir);
+                let p = cache_dir.join("update.sh");
+                if let Err(e) = std::fs::write(&p, include_str!("../update.sh")) {
+                    let _ = out.send(Message::UpdateFinished(Err(e.to_string()))).await;
+                    return;
+                }
+                p
+            };
+            let mut c = Command::new("bash");
+            c.arg(&script_path);
+            if let Some(ref t) = tag {
+                c.args(["--tag", t]);
+            }
+            c
+        };
+
+        #[cfg(target_os = "windows")]
+        let mut cmd = {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let repo_script = manifest_dir.join("update.ps1");
+            let script_path = if manifest_dir.join(".git").exists() && repo_script.exists() {
+                repo_script
+            } else {
+                let _ = std::fs::create_dir_all(&cache_dir);
+                let p = cache_dir.join("update.ps1");
+                if let Err(e) = std::fs::write(&p, include_str!("../update.ps1")) {
+                    let _ = out.send(Message::UpdateFinished(Err(e.to_string()))).await;
+                    return;
+                }
+                p
+            };
+            let mut c = Command::new("powershell");
+            c.creation_flags(CREATE_NO_WINDOW);
+            c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]);
+            c.arg(&script_path);
+            if let Some(ref t) = tag {
+                c.args(["-Tag", t]);
+            }
+            c
+        };
+
+        cmd.stdout(std::process::Stdio::piped());
+        cmd.stderr(std::process::Stdio::piped());
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = out
+                    .send(Message::UpdateFinished(Err(format!(
+                        "Failed to launch update script: {e}"
+                    ))))
+                    .await;
+                return;
+            }
+        };
+
+        let (line_tx, mut line_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        if let Some(stdout) = child.stdout.take() {
+            let tx = line_tx.clone();
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stdout).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let _ = tx.send(line);
+                }
+            });
+        }
+        if let Some(stderr) = child.stderr.take() {
+            let tx = line_tx.clone();
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let _ = tx.send(line);
+                }
+            });
+        }
+        drop(line_tx);
+
+        let mut current_prog = 0.05f32;
+        let mut last_err_line = String::new();
+
+        while let Some(line) = line_rx.recv().await {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(rest) = trimmed.strip_prefix("TUNER_PROGRESS:") {
+                let mut parts = rest.splitn(2, ':');
+                if let Some(pct_str) = parts.next() {
+                    if let Ok(pct) = pct_str.trim().parse::<f32>() {
+                        current_prog = (pct / 100.0).clamp(0.0, 1.0);
+                    }
+                }
+                let status = parts.next().unwrap_or("").trim().to_string();
+                let _ = out
+                    .send(Message::UpdateProgress {
+                        progress: current_prog,
+                        status,
+                    })
+                    .await;
+            } else if trimmed.starts_with("Compiling ") {
+                current_prog = (current_prog + 0.012).min(0.90);
+                let _ = out
+                    .send(Message::UpdateProgress {
+                        progress: current_prog,
+                        status: trimmed.to_string(),
+                    })
+                    .await;
+            } else if trimmed.starts_with("Finished ") {
+                current_prog = 0.92;
+                let _ = out
+                    .send(Message::UpdateProgress {
+                        progress: current_prog,
+                        status: "Installing updated binary…".to_string(),
+                    })
+                    .await;
+            } else {
+                last_err_line = trimmed.to_string();
+            }
+        }
+
+        match child.wait().await {
+            Ok(status) if status.success() => {
+                let _ = out.send(Message::UpdateFinished(Ok(()))).await;
+            }
+            Ok(status) => {
+                let detail = if last_err_line.is_empty() {
+                    format!("Update script exited with status {status}")
+                } else {
+                    last_err_line
+                };
+                let _ = out.send(Message::UpdateFinished(Err(detail))).await;
+            }
+            Err(e) => {
+                let _ = out
+                    .send(Message::UpdateFinished(Err(format!(
+                        "Failed waiting for update script: {e}"
+                    ))))
+                    .await;
+            }
+        }
+    }))
+}
+
+fn relaunch_installed_app() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(home) = dirs::home_dir() {
+            let local_bin = home.join(".local/bin/tuner");
+            if local_bin.exists() && std::process::Command::new(local_bin).spawn().is_ok() {
+                return true;
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = dirs::home_dir() {
+            let app_bundle = home.join("Applications/Tuner.app");
+            if app_bundle.exists()
+                && std::process::Command::new("open")
+                    .arg(app_bundle)
+                    .spawn()
+                    .is_ok()
+            {
+                return true;
+            }
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        return std::process::Command::new(exe).spawn().is_ok();
+    }
+    false
 }
 
 fn open_external_url(url: &str) -> bool {

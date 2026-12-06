@@ -428,6 +428,8 @@ pub struct AppSettings {
     pub sidebar_compact: bool,
     pub max_audio_cache_mb: u32,
     pub chart_country: String,
+    pub auto_check_updates: bool,
+    pub update_remind_after_ts: Option<i64>,
     pub ytm_cookie: String,
     pub ytm_oauth: Option<innertube_rs::OAuth2Tokens>,
 }
@@ -453,6 +455,8 @@ impl Default for AppSettings {
             sidebar_compact: true,
             max_audio_cache_mb: 512,
             chart_country: "US".to_string(),
+            auto_check_updates: true,
+            update_remind_after_ts: None,
             ytm_cookie: String::new(),
             ytm_oauth: None,
         }
