@@ -14,7 +14,6 @@ use crate::ui::theme::{
     surface_panel, track_row_button, track_slider, TunerPalette,
 };
 use iced::font::{Font, Weight};
-#[cfg(target_os = "linux")]
 use iced::widget::mouse_area;
 use iced::widget::{
     button, canvas, column, container, image, pick_list, rich_text, row, rule,
@@ -130,47 +129,51 @@ pub fn root_layout<'a>(app: &'a TunerApp, p: TunerPalette) -> Element<'a, Messag
         base.into()
     };
 
-    let dock = player_bar_view(app, p);
-
     if app.displayed_cinema {
         let c_t = app.cinema_anim.clamp(0.0, 1.0);
         let c_eased = 1.0 - (1.0 - c_t).powi(3);
         let cinema_slide = (1.0 - c_eased) * 64.0;
 
-        let main_shell = column![workspace_upper(), dock]
-            .width(Length::Fill)
-            .height(Length::Fill);
-
-        let cinema_overlay = container(cinema_view(app, p))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .padding(Padding {
-                top: cinema_slide,
-                right: 0.0,
-                bottom: 0.0,
-                left: 0.0,
-            })
-            .style(move |_| container::Style {
-                background: Some(Background::Color(Color {
-                    a: c_eased,
-                    ..Color::from_rgb8(14, 11, 16)
-                })),
-                border: Border {
-                    radius: if cfg!(target_os = "linux") {
-                        16.0.into()
-                    } else {
-                        0.0.into()
+        let cinema_overlay = mouse_area(
+            container(cinema_view(app, p))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .padding(Padding {
+                    top: cinema_slide,
+                    right: 0.0,
+                    bottom: 0.0,
+                    left: 0.0,
+                })
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(Color {
+                        a: c_eased,
+                        ..Color::from_rgb8(14, 11, 16)
+                    })),
+                    border: Border {
+                        radius: if cfg!(target_os = "linux") {
+                            16.0.into()
+                        } else {
+                            0.0.into()
+                        },
+                        width: 0.0,
+                        color: Color::TRANSPARENT,
                     },
-                    width: 0.0,
-                    color: Color::TRANSPARENT,
-                },
-                ..Default::default()
-            });
+                    ..Default::default()
+                }),
+        )
+        .on_press(Message::Noop);
 
-        let cinema_base: Element<'a, Message> = stack![main_shell, cinema_overlay]
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into();
+        let cinema_base: Element<'a, Message> = if c_t >= 0.999 {
+            cinema_overlay.into()
+        } else {
+            let main_shell = column![workspace_upper(), player_bar_view(app, p)]
+                .width(Length::Fill)
+                .height(Length::Fill);
+            stack![main_shell, cinema_overlay]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+        };
 
         if let Some(overlay) = build_toast() {
             let bottom_above_bar = container(overlay)
@@ -189,6 +192,7 @@ pub fn root_layout<'a>(app: &'a TunerApp, p: TunerPalette) -> Element<'a, Messag
         }
         cinema_base
     } else {
+        let dock = player_bar_view(app, p);
         column![workspace_upper(), dock]
             .width(Length::Fill)
             .height(Length::Fill)
@@ -3970,6 +3974,46 @@ fn animated_toggler<'a>(
         ..Default::default()
     })
     .into()
+}
+
+#[cfg(target_os = "linux")]
+pub fn linux_resize_overlay<'a>() -> Element<'a, Message> {
+    use iced::mouse::Interaction;
+    use iced::window::Direction;
+
+    let edge = 5.0;
+    let corner = 10.0;
+
+    let handle = |dir: Direction, cursor: Interaction, w: Length, h: Length| -> Element<'a, Message> {
+        mouse_area(space::horizontal().width(w).height(h))
+            .interaction(cursor)
+            .on_press(Message::ResizeWindow(dir))
+            .into()
+    };
+
+    let top_row = row![
+        handle(Direction::NorthWest, Interaction::ResizingDiagonallyDown, Length::Fixed(corner), Length::Fixed(edge)),
+        handle(Direction::North, Interaction::ResizingVertically, Length::Fill, Length::Fixed(edge)),
+        handle(Direction::NorthEast, Interaction::ResizingDiagonallyUp, Length::Fixed(corner), Length::Fixed(edge)),
+    ];
+
+    let mid_row = row![
+        handle(Direction::West, Interaction::ResizingHorizontally, Length::Fixed(edge), Length::Fill),
+        space::horizontal().width(Length::Fill).height(Length::Fill),
+        handle(Direction::East, Interaction::ResizingHorizontally, Length::Fixed(edge), Length::Fill),
+    ]
+    .height(Length::Fill);
+
+    let bot_row = row![
+        handle(Direction::SouthWest, Interaction::ResizingDiagonallyUp, Length::Fixed(corner), Length::Fixed(edge)),
+        handle(Direction::South, Interaction::ResizingVertically, Length::Fill, Length::Fixed(edge)),
+        handle(Direction::SouthEast, Interaction::ResizingDiagonallyDown, Length::Fixed(corner), Length::Fixed(edge)),
+    ];
+
+    column![top_row, mid_row, bot_row]
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
 }
 
 #[cfg(target_os = "linux")]

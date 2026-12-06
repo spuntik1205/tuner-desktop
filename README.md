@@ -41,7 +41,21 @@ Windows (PowerShell):
 .\install.ps1
 ```
 
-Both scripts build a release binary and install it for the current user. On Linux and macOS it goes to `~/.local/bin/tuner`, plus a desktop entry or app bundle. On Windows it goes to `%LOCALAPPDATA%\Programs\Tuner`, gets added to your `PATH`, and gets a Start Menu shortcut.
+Both scripts build a release binary and install it for the current user. On Linux and macOS it goes to `~/.local/bin/tuner`, plus a desktop entry or app bundle. On Windows it goes to `%LOCALAPPDATA%\Programs\Tuner`, gets added to your `PATH`, and gets a Start Menu shortcut (`install.ps1` also installs Rust via `rustup` if missing).
+
+## Uninstall
+
+Linux / macOS:
+
+```bash
+./uninstall.sh        # add --purge to also remove settings, library, and cache
+```
+
+Windows (PowerShell):
+
+```powershell
+.\uninstall.ps1       # add -Purge to also remove settings, library, and cache
+```
 
 ## Building manually
 

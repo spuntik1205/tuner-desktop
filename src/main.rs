@@ -43,6 +43,8 @@ fn main() -> iced::Result {
     #[allow(unused_mut)]
     let mut win_settings = window::Settings {
         size: Size::new(1260.0, 820.0),
+        min_size: Some(Size::new(780.0, 520.0)),
+        resizable: true,
         position: window::Position::Centered,
         decorations: !cfg!(target_os = "linux"),
         transparent: cfg!(target_os = "linux"),

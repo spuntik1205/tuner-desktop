@@ -62,10 +62,11 @@ pub fn run_auth_window(profile_dir: PathBuf, fresh: bool) -> anyhow::Result<()> 
             NewWindowResponse::Deny
         });
 
-    // Edge WebView2 on Windows and WKWebView on macOS already carry native
-    // Chromium/Safari identities trusted by Google Sign-In. Linux WebKitGTK's
-    // default UA is frequently flagged as unsupported, so use Safari macOS UA.
-    #[cfg(all(unix, not(target_os = "macos")))]
+    // Edge WebView2 on Windows already carries a Chromium identity trusted by
+    // Google Sign-In. On Unix (macOS WKWebView and Linux WebKitGTK), the
+    // default embedded WebView UA lacks `Version/... Safari/...`, which causes
+    // YouTube Music to report "Your browser isn't optimized for YouTube Music".
+    #[cfg(unix)]
     {
         builder = builder.with_user_agent(
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15",

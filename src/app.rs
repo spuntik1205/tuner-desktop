@@ -123,6 +123,8 @@ pub enum Message {
     WindowHandleCaptured(u64),
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     DragWindow,
+    #[cfg(target_os = "linux")]
+    ResizeWindow(window::Direction),
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     MinimizeWindow,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -586,7 +588,7 @@ impl TunerApp {
         ]
     }
 
-    fn should_animate(&self) -> bool {
+    fn needs_high_fps(&self) -> bool {
         let panel_target = if self.right_panel.is_some() { 1.0 } else { 0.0 };
         let cinema_target = if self.cinema_mode { 1.0 } else { 0.0 };
         let toggles_animating = self
@@ -598,12 +600,10 @@ impl TunerApp {
             || (cinema_target - self.cinema_anim).abs() > 0.002
             || self.view_transition < 0.998
             || toggles_animating;
-        self.auth_state != AuthState::Authenticated
-            || self.status == PlaybackStatus::Playing
-            || self.status == PlaybackStatus::Loading
-            || self.cinema_mode
-            || self.displayed_cinema
-            || ui_transitioning
+        let visualizer_active = self.displayed_cinema
+            && self.settings.visualizer_enabled
+            && self.status == PlaybackStatus::Playing;
+        self.auth_state != AuthState::Authenticated || ui_transitioning || visualizer_active
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
@@ -650,8 +650,13 @@ impl TunerApp {
         let tick_sub = iced::time::every(std::time::Duration::from_secs(1)).map(|_| Message::Tick);
 
         let mut subs = vec![audio_sub, media_sub, events_sub, window_sub, tick_sub];
-        if self.should_animate() {
+        if self.needs_high_fps() {
             subs.push(window::frames().map(Message::AnimFrame));
+        } else if self.status == PlaybackStatus::Playing || self.status == PlaybackStatus::Loading {
+            subs.push(
+                iced::time::every(std::time::Duration::from_millis(100))
+                    .map(|_| Message::AnimFrame(std::time::Instant::now())),
+            );
         }
         Subscription::batch(subs)
     }
@@ -700,7 +705,7 @@ impl TunerApp {
 
                 let cinema_target = if self.cinema_mode { 1.0 } else { 0.0 };
                 if (cinema_target - self.cinema_anim).abs() > 0.001 {
-                    let step = dt * 5.8;
+                    let step = dt * 7.5;
                     if self.cinema_anim < cinema_target {
                         self.cinema_anim = (self.cinema_anim + step).min(cinema_target);
                     } else {
@@ -790,6 +795,14 @@ impl TunerApp {
                     window::drag(id)
                 } else {
                     window::latest().and_then(window::drag)
+                }
+            }
+            #[cfg(target_os = "linux")]
+            Message::ResizeWindow(dir) => {
+                if let Some(id) = self.main_window_id {
+                    window::drag_resize(id, dir)
+                } else {
+                    window::latest().and_then(move |id| window::drag_resize(id, dir))
                 }
             }
             Message::MinimizeWindow => {
@@ -992,7 +1005,11 @@ impl TunerApp {
                         )
                     }
                     Err(err) => {
-                        self.auth_state = AuthState::LoggedOut { error: Some(err) };
+                        self.auth_state = AuthState::LoggedOut {
+                            error: Some(format!(
+                                "Device Code sign-in failed ({err}). Google frequently blocks the TV Device Code client—please use \"Sign in with YouTube Music\" or paste cookies.txt instead."
+                            )),
+                        };
                         Task::none()
                     }
                 }
@@ -1026,7 +1043,11 @@ impl TunerApp {
                         )
                     }
                     Err(err) => {
-                        self.auth_state = AuthState::LoggedOut { error: Some(err) };
+                        self.auth_state = AuthState::LoggedOut {
+                            error: Some(format!(
+                                "Device Code sign-in failed ({err}). Google frequently blocks the TV Device Code client—please use \"Sign in with YouTube Music\" or paste cookies.txt instead."
+                            )),
+                        };
                         Task::none()
                     }
                 }
@@ -2568,6 +2589,9 @@ impl TunerApp {
         } else {
             stack![backdrop, foreground]
         };
+
+        #[cfg(target_os = "linux")]
+        let root_content = stack![root_content, views::linux_resize_overlay()];
 
         container(root_content)
             .width(Length::Fill)
