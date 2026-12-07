@@ -406,6 +406,94 @@ impl std::fmt::Display for AccentMode {
 }
 
 pub const SYSTEM_DEFAULT_FONT: &str = "System Default";
+pub const EQ_BANDS: usize = 10;
+pub const EQ_FREQS: [f32; EQ_BANDS] = [
+    31.0, 62.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0,
+];
+pub const EQ_LABELS: [&str; EQ_BANDS] = [
+    "31", "62", "125", "250", "500", "1k", "2k", "4k", "8k", "16k",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum UiMode {
+    #[default]
+    Basic,
+    Gradient,
+}
+
+impl UiMode {
+    pub const ALL: [UiMode; 2] = [UiMode::Basic, UiMode::Gradient];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Basic => "Basic",
+            Self::Gradient => "Gradient (Reactive)",
+        }
+    }
+}
+
+impl std::fmt::Display for UiMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum EqPreset {
+    #[default]
+    Flat,
+    BassBoost,
+    Vocal,
+    Electronic,
+    Rock,
+    TrebleBoost,
+    LateNight,
+    Custom,
+}
+
+impl EqPreset {
+    pub const ALL: [EqPreset; 8] = [
+        EqPreset::Flat,
+        EqPreset::BassBoost,
+        EqPreset::Vocal,
+        EqPreset::Electronic,
+        EqPreset::Rock,
+        EqPreset::TrebleBoost,
+        EqPreset::LateNight,
+        EqPreset::Custom,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Flat => "Flat",
+            Self::BassBoost => "Bass Boost",
+            Self::Vocal => "Vocal",
+            Self::Electronic => "Electronic",
+            Self::Rock => "Rock",
+            Self::TrebleBoost => "Treble Boost",
+            Self::LateNight => "Late Night",
+            Self::Custom => "Custom",
+        }
+    }
+
+    pub fn gains(self) -> [f32; EQ_BANDS] {
+        match self {
+            Self::Flat | Self::Custom => [0.0; EQ_BANDS],
+            Self::BassBoost => [6.5, 5.5, 4.0, 2.0, 0.5, 0.0, 0.0, 0.5, 1.0, 1.0],
+            Self::Vocal => [-2.0, -1.5, -0.5, 1.5, 3.5, 4.5, 4.0, 2.5, 1.0, 0.0],
+            Self::Electronic => [4.5, 3.5, 1.5, 0.0, -1.5, 0.5, 2.0, 3.5, 4.5, 4.0],
+            Self::Rock => [4.0, 3.0, 1.5, -0.5, -1.5, 0.5, 2.5, 3.5, 4.0, 3.5],
+            Self::TrebleBoost => [-1.0, -0.5, 0.0, 0.0, 0.5, 1.5, 3.0, 4.5, 5.5, 6.0],
+            Self::LateNight => [2.5, 2.0, 1.0, 0.5, 1.0, 1.5, 1.0, -1.0, -2.5, -3.5],
+        }
+    }
+}
+
+impl std::fmt::Display for EqPreset {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.label())
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -422,7 +510,11 @@ pub struct AppSettings {
     pub lyrics_font_size: u16,
     pub lyrics_offset_ms: i64,
     pub accent_mode: AccentMode,
+    pub ui_mode: UiMode,
     pub ui_font: String,
+    pub eq_enabled: bool,
+    pub eq_preset: EqPreset,
+    pub eq_gains: [f32; EQ_BANDS],
     pub ambient_backdrop: bool,
     pub visualizer_enabled: bool,
     pub sidebar_compact: bool,
@@ -430,6 +522,8 @@ pub struct AppSettings {
     pub chart_country: String,
     pub auto_check_updates: bool,
     pub update_remind_after_ts: Option<i64>,
+    pub discord_rpc_enabled: bool,
+    pub discord_client_id: String,
     pub ytm_cookie: String,
     pub ytm_oauth: Option<innertube_rs::OAuth2Tokens>,
 }
@@ -449,7 +543,11 @@ impl Default for AppSettings {
             lyrics_font_size: 30,
             lyrics_offset_ms: 0,
             accent_mode: AccentMode::Crimson,
+            ui_mode: UiMode::Basic,
             ui_font: SYSTEM_DEFAULT_FONT.to_string(),
+            eq_enabled: false,
+            eq_preset: EqPreset::Flat,
+            eq_gains: [0.0; EQ_BANDS],
             ambient_backdrop: true,
             visualizer_enabled: true,
             sidebar_compact: true,
@@ -457,6 +555,10 @@ impl Default for AppSettings {
             chart_country: "US".to_string(),
             auto_check_updates: true,
             update_remind_after_ts: None,
+            discord_rpc_enabled: true,
+            discord_client_id: option_env!("TUNER_DISCORD_CLIENT_ID")
+                .unwrap_or("")
+                .to_string(),
             ytm_cookie: String::new(),
             ytm_oauth: None,
         }

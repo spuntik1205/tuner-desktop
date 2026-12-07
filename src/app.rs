@@ -3,12 +3,14 @@ use crate::audio::{
     SPECTRUM_BANDS,
 };
 use crate::auth_window::AUTH_COOKIE_PREFIX;
+use crate::discord_rpc::{DiscordPresenceUpdate, DiscordRpcHandle, DISCORD_APP_ID};
 use crate::lyrics::LyricsClient;
 use crate::media_keys::SystemMediaControls;
 use crate::model::{
     AccentMode, AlbumDetail, AlbumSummary, AppSettings, ArtistDetail, ArtistSummary, AudioQuality,
-    GenreDetail, HomeFeedData, LibraryData, LocalPlaylist, LyricsData, LyricsSource, PlaylistDetail,
-    RepeatMode, SearchCategory, SearchResultsData, Track, YtmAccountLibrary,
+    EqPreset, GenreDetail, HomeFeedData, LibraryData, LocalPlaylist, LyricsData, LyricsSource,
+    PlaylistDetail, RepeatMode, SearchCategory, SearchResultsData, Track, UiMode,
+    YtmAccountLibrary, EQ_BANDS,
 };
 use crate::storage::{
     cache_usage_bytes, clear_all_caches, load_cached_cover, load_cached_lyrics, load_library,
@@ -65,6 +67,7 @@ pub enum LibraryTab {
 pub enum RightPanel {
     Lyrics,
     Queue,
+    Equalizer,
 }
 
 #[derive(Debug, Clone)]
@@ -119,6 +122,7 @@ pub enum Message {
     LoadCookiesFile,
     SignOutYtm,
     WindowOpened(window::Id),
+    WindowClosed(window::Id),
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     WindowHandleCaptured(u64),
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -131,6 +135,9 @@ pub enum Message {
     ToggleMaximizeWindow,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     CloseWindow,
+    TogglePopupPlayer,
+    DragPopupWindow,
+    ClosePopupPlayer,
     GlobalEvent(event::Event, event::Status),
     AnimFrame(std::time::Instant),
     Tick,
@@ -230,7 +237,14 @@ pub enum Message {
     ToggleLyricsAutoScroll(bool),
     SetLyricsFontSize(u16),
     SetAccentMode(AccentMode),
+    SetUiMode(UiMode),
     SetUiFont(String),
+    ToggleEqEnabled(bool),
+    SetEqPreset(EqPreset),
+    SetEqBand { band: usize, db: f32 },
+    ResetEq,
+    ToggleDiscordRpc(bool),
+    SettingsScrolled(f32),
     ToggleAmbientBackdrop(bool),
     ToggleVisualizer(bool),
     SetChartCountry(String),
@@ -268,9 +282,12 @@ pub enum ToggleKey {
     AmbientBackdrop = 5,
     Visualizer = 6,
     AutoUpdateCheck = 7,
+    EqEnabled = 8,
+    PopupPlayer = 9,
+    DiscordRpc = 10,
 }
 
-pub const TOGGLE_COUNT: usize = 8;
+pub const TOGGLE_COUNT: usize = 11;
 
 pub struct TunerApp {
     pub paths: AppPaths,
@@ -286,11 +303,13 @@ pub struct TunerApp {
     audio_rx: Arc<Mutex<Option<mpsc::UnboundedReceiver<AudioEvent>>>>,
     pub media_keys: Arc<Mutex<SystemMediaControls>>,
     media_rx: Arc<Mutex<Option<mpsc::UnboundedReceiver<MediaControlEvent>>>>,
+    pub discord_rpc: DiscordRpcHandle,
     pub output_devices: Vec<String>,
     pub available_fonts: Vec<String>,
 
     // Navigation & Auth
     pub main_window_id: Option<window::Id>,
+    pub popup_window_id: Option<window::Id>,
     pub auth_state: AuthState,
     pub auth_submitting: bool,
     pub web_login_running: bool,
@@ -361,6 +380,7 @@ pub struct TunerApp {
     pub lyrics: Option<LyricsData>,
     pub lyrics_scroll_id: Id,
     pub settings_scroll_id: Id,
+    pub settings_scroll_y: f32,
     last_scrolled_lyric: Option<usize>,
 
     // Covers & Dynamic Palette
@@ -386,6 +406,17 @@ pub struct TunerApp {
 
 impl Drop for TunerApp {
     fn drop(&mut self) {
+        self.discord_rpc.update(DiscordPresenceUpdate {
+            enabled: false,
+            client_id: self.settings.discord_client_id.clone(),
+            is_playing: false,
+            title: String::new(),
+            artist: String::new(),
+            album: None,
+            cover_url: None,
+            position_ms: 0,
+            duration_ms: 0,
+        });
         self.audio.send(AudioCommand::Shutdown);
     }
 }
@@ -406,11 +437,18 @@ impl TunerApp {
         audio.send(AudioCommand::SetVolume(settings.volume));
         audio.send(AudioCommand::SetNormalization(settings.normalize_loudness));
         audio.send(AudioCommand::SetCrossfadeSecs(settings.crossfade_secs));
+        audio.send(AudioCommand::SetEq {
+            enabled: settings.eq_enabled,
+            gains: settings.eq_gains,
+        });
         if let Some(dev) = settings.output_device.clone() {
             audio.send(AudioCommand::SetOutputDevice(Some(dev)));
         }
 
+        let (main_id, open_main_task) = window::open(crate::main_window_settings());
+
         let (media_controls, media_rx) = SystemMediaControls::new();
+        let discord_rpc = DiscordRpcHandle::spawn();
         let cookie_draft = settings.ytm_cookie.clone();
         let has_saved_auth = !cookie_draft.trim().is_empty() || settings.ytm_oauth.is_some();
         let output_devices = list_output_devices();
@@ -429,6 +467,9 @@ impl TunerApp {
             if settings.ambient_backdrop { 1.0 } else { 0.0 },
             if settings.visualizer_enabled { 1.0 } else { 0.0 },
             if settings.auto_check_updates { 1.0 } else { 0.0 },
+            if settings.eq_enabled { 1.0 } else { 0.0 },
+            0.0,
+            if settings.discord_rpc_enabled { 1.0 } else { 0.0 },
         ];
 
         let mut app = Self {
@@ -447,9 +488,11 @@ impl TunerApp {
             audio_rx: Arc::new(Mutex::new(Some(audio_rx))),
             media_keys: Arc::new(Mutex::new(media_controls)),
             media_rx: Arc::new(Mutex::new(Some(media_rx))),
+            discord_rpc,
             output_devices,
             available_fonts,
-            main_window_id: None,
+            main_window_id: Some(main_id),
+            popup_window_id: None,
             auth_state: if has_saved_auth {
                 AuthState::Checking
             } else {
@@ -515,6 +558,7 @@ impl TunerApp {
             lyrics: None,
             lyrics_scroll_id: Id::new("tuner_lyrics_scroll"),
             settings_scroll_id: Id::new("tuner_settings_scroll"),
+            settings_scroll_y: 0.0,
             last_scrolled_lyric: None,
             covers: HashMap::new(),
             cover_palettes: HashMap::new(),
@@ -579,10 +623,17 @@ impl TunerApp {
             Task::none()
         };
 
-        (app, Task::batch([init_task, cover_task, update_task]))
+        let open_task = open_main_task.map(Message::WindowOpened);
+        (app, Task::batch([open_task, init_task, cover_task, update_task]))
     }
 
-    pub fn title(&self) -> String {
+    pub fn title(&self, window_id: window::Id) -> String {
+        if Some(window_id) == self.popup_window_id {
+            if let Some(track) = &self.current_track {
+                return format!("{} · {} — Tuner Mini", track.title, track.artist_line());
+            }
+            return "Tuner Mini Player".to_string();
+        }
         if let Some(track) = &self.current_track {
             format!("{} · {} — Tuner", track.title, track.artist_line())
         } else {
@@ -593,10 +644,25 @@ impl TunerApp {
     pub fn palette(&self) -> TunerPalette {
         TunerPalette::from_mode(self.settings.accent_mode, None)
             .with_font(crate::ui::theme::resolve_ui_font(&self.settings.ui_font))
+            .with_ui_mode(self.settings.ui_mode, self.smooth_energy)
     }
 
-    pub fn theme(&self) -> iced::Theme {
+    pub fn theme(&self, _window_id: window::Id) -> iced::Theme {
         iced::Theme::Dark
+    }
+
+    fn preserve_settings_scroll(&self) -> Task<Message> {
+        if self.route == Route::Settings && self.settings_scroll_y > 0.5 {
+            operation::scroll_to(
+                self.settings_scroll_id.clone(),
+                scrollable::AbsoluteOffset {
+                    x: None,
+                    y: Some(self.settings_scroll_y),
+                },
+            )
+        } else {
+            Task::none()
+        }
     }
 
     pub fn style(&self, _theme: &iced::Theme) -> iced::theme::Style {
@@ -620,7 +686,39 @@ impl TunerApp {
             if self.settings.ambient_backdrop { 1.0 } else { 0.0 },
             if self.settings.visualizer_enabled { 1.0 } else { 0.0 },
             if self.settings.auto_check_updates { 1.0 } else { 0.0 },
+            if self.settings.eq_enabled { 1.0 } else { 0.0 },
+            if self.popup_window_id.is_some() { 1.0 } else { 0.0 },
+            if self.settings.discord_rpc_enabled { 1.0 } else { 0.0 },
         ]
+    }
+
+    fn sync_discord_presence(&self) {
+        let (title, artist, album, cover_url) = if let Some(track) = &self.current_track {
+            (
+                track.title.clone(),
+                track.artist_line(),
+                track.album.as_ref().map(|a| a.name.clone()),
+                track.thumbnail_url.clone(),
+            )
+        } else {
+            (String::new(), String::new(), None, None)
+        };
+        let client_id = if self.settings.discord_client_id.trim().is_empty() {
+            DISCORD_APP_ID.to_string()
+        } else {
+            self.settings.discord_client_id.clone()
+        };
+        self.discord_rpc.update(DiscordPresenceUpdate {
+            enabled: self.settings.discord_rpc_enabled,
+            client_id,
+            is_playing: self.status == PlaybackStatus::Playing,
+            title,
+            artist,
+            album,
+            cover_url,
+            position_ms: self.position_ms,
+            duration_ms: self.duration_ms,
+        });
     }
 
     fn needs_high_fps(&self) -> bool {
@@ -635,10 +733,11 @@ impl TunerApp {
             || (cinema_target - self.cinema_anim).abs() > 0.002
             || self.view_transition < 0.998
             || toggles_animating;
-        let visualizer_active = self.displayed_cinema
-            && self.settings.visualizer_enabled
+        let reactive_active = (self.settings.ui_mode == UiMode::Gradient
+            || (self.displayed_cinema && self.settings.visualizer_enabled)
+            || self.displayed_right_panel == Some(RightPanel::Equalizer))
             && self.status == PlaybackStatus::Playing;
-        self.auth_state != AuthState::Authenticated || ui_transitioning || visualizer_active
+        self.auth_state != AuthState::Authenticated || ui_transitioning || reactive_active
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
@@ -682,9 +781,10 @@ impl TunerApp {
         });
 
         let window_sub = window::open_events().map(Message::WindowOpened);
+        let close_sub = window::close_events().map(Message::WindowClosed);
         let tick_sub = iced::time::every(std::time::Duration::from_secs(1)).map(|_| Message::Tick);
 
-        let mut subs = vec![audio_sub, media_sub, events_sub, window_sub, tick_sub];
+        let mut subs = vec![audio_sub, media_sub, events_sub, window_sub, close_sub, tick_sub];
         if self.needs_high_fps() {
             subs.push(window::frames().map(Message::AnimFrame));
         } else if self.status == PlaybackStatus::Playing || self.status == PlaybackStatus::Loading {
@@ -804,24 +904,64 @@ impl TunerApp {
                 Task::none()
             }
             Message::WindowOpened(id) => {
+                if Some(id) == self.popup_window_id {
+                    return window::set_level(id, window::Level::AlwaysOnTop);
+                }
                 if self.main_window_id.is_none() {
                     self.main_window_id = Some(id);
                 }
                 #[cfg(target_os = "windows")]
                 {
-                    return window::run(id, move |win| {
-                        use raw_window_handle::RawWindowHandle;
-                        if let Ok(handle) = win.window_handle() {
-                            if let RawWindowHandle::Win32(w32) = handle.as_raw() {
-                                return w32.hwnd.get() as u64;
+                    if Some(id) == self.main_window_id {
+                        return window::run(id, move |win| {
+                            use raw_window_handle::RawWindowHandle;
+                            if let Ok(handle) = win.window_handle() {
+                                if let RawWindowHandle::Win32(w32) = handle.as_raw() {
+                                    return w32.hwnd.get() as u64;
+                                }
                             }
-                        }
-                        0u64
-                    })
-                    .map(Message::WindowHandleCaptured);
+                            0u64
+                        })
+                        .map(Message::WindowHandleCaptured);
+                    }
                 }
-                #[cfg(not(target_os = "windows"))]
-                {
+                Task::none()
+            }
+            Message::WindowClosed(id) => {
+                if Some(id) == self.main_window_id {
+                    self.main_window_id = None;
+                    if let Some(pid) = self.popup_window_id.take() {
+                        return Task::batch([window::close(pid), iced::exit()]);
+                    }
+                    iced::exit()
+                } else {
+                    if Some(id) == self.popup_window_id {
+                        self.popup_window_id = None;
+                    }
+                    Task::none()
+                }
+            }
+            Message::TogglePopupPlayer => {
+                let win_task = if let Some(pid) = self.popup_window_id.take() {
+                    window::close(pid)
+                } else {
+                    let (pid, task) = window::open(crate::popup_window_settings());
+                    self.popup_window_id = Some(pid);
+                    task.discard()
+                };
+                Task::batch([win_task, self.preserve_settings_scroll()])
+            }
+            Message::DragPopupWindow => {
+                if let Some(pid) = self.popup_window_id {
+                    window::drag(pid)
+                } else {
+                    Task::none()
+                }
+            }
+            Message::ClosePopupPlayer => {
+                if let Some(pid) = self.popup_window_id.take() {
+                    window::close(pid)
+                } else {
                     Task::none()
                 }
             }
@@ -855,11 +995,10 @@ impl TunerApp {
                 }
             }
             Message::CloseWindow => {
-                if let Some(id) = self.main_window_id {
-                    window::close(id)
-                } else {
-                    window::latest().and_then(window::close)
+                if let Some(pid) = self.popup_window_id.take() {
+                    let _ = window::close::<Message>(pid);
                 }
+                iced::exit()
             }
             Message::WindowHandleCaptured(hwnd) => {
                 #[cfg(target_os = "windows")]
@@ -1946,6 +2085,7 @@ impl TunerApp {
                     self.media_keys
                         .lock()
                         .update_playback(self.status, target_ms);
+                    self.sync_discord_presence();
                 }
                 Task::none()
             }
@@ -1954,6 +2094,7 @@ impl TunerApp {
                 self.smooth_position_ms = ms as f64;
                 self.audio.send(AudioCommand::SeekMs(ms));
                 self.media_keys.lock().update_playback(self.status, ms);
+                self.sync_discord_presence();
                 Task::none()
             }
             Message::VolumeChanged(v) => {
@@ -1992,6 +2133,7 @@ impl TunerApp {
                     self.media_keys
                         .lock()
                         .update_playback(status, self.position_ms);
+                    self.sync_discord_presence();
                     Task::none()
                 }
                 AudioEvent::Progress {
@@ -2416,7 +2558,7 @@ impl TunerApp {
             Message::SetAudioQuality(q) => {
                 self.settings.audio_quality = q;
                 let _ = save_settings(&self.paths, &self.settings);
-                Task::none()
+                self.preserve_settings_scroll()
             }
             Message::SetOutputDevice(dev) => {
                 let target = if dev == "System Default" {
@@ -2427,68 +2569,129 @@ impl TunerApp {
                 self.settings.output_device = target.clone();
                 self.audio.send(AudioCommand::SetOutputDevice(target));
                 let _ = save_settings(&self.paths, &self.settings);
-                Task::none()
+                self.preserve_settings_scroll()
             }
             Message::RefreshOutputDevices => {
                 self.audio.send(AudioCommand::RefreshDevices);
-                Task::none()
+                self.preserve_settings_scroll()
             }
             Message::ToggleNormalization(v) => {
                 self.settings.normalize_loudness = v;
                 self.audio.send(AudioCommand::SetNormalization(v));
                 let _ = save_settings(&self.paths, &self.settings);
-                Task::none()
+                self.preserve_settings_scroll()
             }
             Message::SetCrossfadeSecs(s) => {
                 self.settings.crossfade_secs = s;
                 self.audio.send(AudioCommand::SetCrossfadeSecs(s));
                 let _ = save_settings(&self.paths, &self.settings);
-                Task::none()
+                self.preserve_settings_scroll()
             }
             Message::ToggleAutoplayRadio(v) => {
                 self.settings.autoplay_radio = v;
                 let _ = save_settings(&self.paths, &self.settings);
-                Task::none()
+                self.preserve_settings_scroll()
             }
             Message::ToggleLrclib(v) => {
                 self.settings.lrclib_enabled = v;
                 let _ = save_settings(&self.paths, &self.settings);
-                Task::none()
+                self.preserve_settings_scroll()
             }
             Message::ToggleYtmLyricsFallback(v) => {
                 self.settings.ytm_lyrics_fallback = v;
                 let _ = save_settings(&self.paths, &self.settings);
-                Task::none()
+                self.preserve_settings_scroll()
             }
             Message::ToggleLyricsAutoScroll(v) => {
                 self.settings.lyrics_auto_scroll = v;
                 let _ = save_settings(&self.paths, &self.settings);
-                Task::none()
+                self.preserve_settings_scroll()
             }
             Message::SetLyricsFontSize(sz) => {
                 self.settings.lyrics_font_size = sz.clamp(16, 42);
                 let _ = save_settings(&self.paths, &self.settings);
-                Task::none()
+                self.preserve_settings_scroll()
             }
             Message::SetAccentMode(m) => {
                 self.settings.accent_mode = m;
                 let _ = save_settings(&self.paths, &self.settings);
-                Task::none()
+                self.preserve_settings_scroll()
+            }
+            Message::SetUiMode(mode) => {
+                self.settings.ui_mode = mode;
+                let _ = save_settings(&self.paths, &self.settings);
+                self.preserve_settings_scroll()
             }
             Message::SetUiFont(font) => {
                 self.settings.ui_font = font;
                 let _ = save_settings(&self.paths, &self.settings);
+                self.preserve_settings_scroll()
+            }
+            Message::ToggleEqEnabled(v) => {
+                self.settings.eq_enabled = v;
+                self.audio.send(AudioCommand::SetEq {
+                    enabled: self.settings.eq_enabled,
+                    gains: self.settings.eq_gains,
+                });
+                let _ = save_settings(&self.paths, &self.settings);
+                self.preserve_settings_scroll()
+            }
+            Message::SetEqPreset(preset) => {
+                self.settings.eq_preset = preset;
+                if preset != EqPreset::Custom {
+                    self.settings.eq_gains = preset.gains();
+                    self.settings.eq_enabled = preset != EqPreset::Flat;
+                }
+                self.audio.send(AudioCommand::SetEq {
+                    enabled: self.settings.eq_enabled,
+                    gains: self.settings.eq_gains,
+                });
+                let _ = save_settings(&self.paths, &self.settings);
+                self.preserve_settings_scroll()
+            }
+            Message::SetEqBand { band, db } => {
+                if band < EQ_BANDS {
+                    self.settings.eq_gains[band] = (db * 2.0).round() / 2.0;
+                    self.settings.eq_preset = EqPreset::Custom;
+                    self.settings.eq_enabled = true;
+                    self.audio.send(AudioCommand::SetEq {
+                        enabled: self.settings.eq_enabled,
+                        gains: self.settings.eq_gains,
+                    });
+                    let _ = save_settings(&self.paths, &self.settings);
+                }
+                self.preserve_settings_scroll()
+            }
+            Message::ResetEq => {
+                self.settings.eq_preset = EqPreset::Flat;
+                self.settings.eq_gains = [0.0; EQ_BANDS];
+                self.settings.eq_enabled = false;
+                self.audio.send(AudioCommand::SetEq {
+                    enabled: false,
+                    gains: self.settings.eq_gains,
+                });
+                let _ = save_settings(&self.paths, &self.settings);
+                self.preserve_settings_scroll()
+            }
+            Message::ToggleDiscordRpc(v) => {
+                self.settings.discord_rpc_enabled = v;
+                let _ = save_settings(&self.paths, &self.settings);
+                self.sync_discord_presence();
+                self.preserve_settings_scroll()
+            }
+            Message::SettingsScrolled(y) => {
+                self.settings_scroll_y = y;
                 Task::none()
             }
             Message::ToggleAmbientBackdrop(v) => {
                 self.settings.ambient_backdrop = v;
                 let _ = save_settings(&self.paths, &self.settings);
-                Task::none()
+                self.preserve_settings_scroll()
             }
             Message::ToggleVisualizer(v) => {
                 self.settings.visualizer_enabled = v;
                 let _ = save_settings(&self.paths, &self.settings);
-                Task::none()
+                self.preserve_settings_scroll()
             }
             Message::ToggleAutoUpdateCheck(v) => {
                 self.settings.auto_check_updates = v;
@@ -2496,7 +2699,7 @@ impl TunerApp {
                     self.settings.update_remind_after_ts = None;
                 }
                 let _ = save_settings(&self.paths, &self.settings);
-                Task::none()
+                self.preserve_settings_scroll()
             }
             Message::SetChartCountry(cc) => {
                 self.settings.chart_country = cc;
@@ -2661,56 +2864,92 @@ impl TunerApp {
         }
     }
 
-    pub fn view(&self) -> Element<'_, Message> {
+    pub fn view(&self, window_id: window::Id) -> Element<'_, Message> {
         let palette = self.palette();
         let energy = self.smooth_energy;
 
+        if Some(window_id) == self.popup_window_id {
+            let popup_bg = canvas(AmbientBackdrop {
+                primary: palette.accent,
+                secondary: palette.accent_secondary,
+                energy,
+                enabled: self.settings.ui_mode == UiMode::Gradient,
+            })
+            .width(Length::Fill)
+            .height(Length::Fill);
+
+            let popup_fg = views::popup_player_view(self, palette);
+            return container(stack![popup_bg, popup_fg])
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .clip(true)
+                .style(|_| container::Style {
+                    background: Some(iced::Background::Color(Color::from_rgb8(14, 14, 18))),
+                    border: iced::Border {
+                        color: iced::Color::from_rgba8(255, 255, 255, 0.12),
+                        width: 1.0,
+                        radius: 16.0.into(),
+                    },
+                    ..Default::default()
+                })
+                .into();
+        }
+
+        let gradient_bg = self.settings.ui_mode == UiMode::Gradient && !self.displayed_cinema;
         let backdrop = canvas(AmbientBackdrop {
             primary: palette.accent,
             secondary: palette.accent_secondary,
             energy,
-            enabled: self.auth_state != AuthState::Authenticated
-                && self.settings.ambient_backdrop,
+            enabled: (self.auth_state != AuthState::Authenticated
+                && self.settings.ambient_backdrop)
+                || (self.auth_state == AuthState::Authenticated && gradient_bg),
         })
         .width(Length::Fill)
         .height(Length::Fill);
 
         let foreground = views::root_layout(self, palette);
 
-        let root_content = if self.auth_state == AuthState::Authenticated {
+        let modal_slot: Element<'_, Message> = if self.auth_state == AuthState::Authenticated {
             if let Some(track) = &self.add_to_playlist_modal {
-                let modal = views::add_to_playlist_modal(self, palette, track);
-                stack![backdrop, foreground, modal]
+                views::add_to_playlist_modal(self, palette, track)
             } else if self.update_prompt_open {
                 if let Some(upd) = &self.available_update {
-                    let modal = views::update_modal(self, palette, upd);
-                    stack![backdrop, foreground, modal]
+                    views::update_modal(self, palette, upd)
                 } else {
-                    stack![backdrop, foreground]
+                    iced::widget::space::horizontal().width(0).height(0).into()
                 }
             } else {
-                stack![backdrop, foreground]
+                iced::widget::space::horizontal().width(0).height(0).into()
             }
         } else if self.update_prompt_open {
             if let Some(upd) = &self.available_update {
-                let modal = views::update_modal(self, palette, upd);
-                stack![backdrop, foreground, modal]
+                views::update_modal(self, palette, upd)
             } else {
-                stack![backdrop, foreground]
+                iced::widget::space::horizontal().width(0).height(0).into()
             }
         } else {
-            stack![backdrop, foreground]
+            iced::widget::space::horizontal().width(0).height(0).into()
         };
+
+        let root_content = stack![backdrop, foreground, modal_slot];
 
         #[cfg(target_os = "linux")]
         let root_content = stack![root_content, views::linux_resize_overlay()];
+
+        let outer_bg = if cfg!(target_os = "linux")
+            && (self.settings.ui_mode == UiMode::Gradient || self.displayed_cinema)
+        {
+            None
+        } else {
+            Some(iced::Background::Color(Color::BLACK))
+        };
 
         container(root_content)
             .width(Length::Fill)
             .height(Length::Fill)
             .clip(true)
-            .style(|_| container::Style {
-                background: Some(iced::Background::Color(Color::BLACK)),
+            .style(move |_| container::Style {
+                background: outer_bg,
                 border: iced::Border {
                     radius: if cfg!(target_os = "linux") {
                         16.0.into()

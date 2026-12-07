@@ -1,4 +1,4 @@
-use crate::model::{AccentMode, SYSTEM_DEFAULT_FONT};
+use crate::model::{AccentMode, UiMode, SYSTEM_DEFAULT_FONT};
 use iced::border;
 use iced::font::{Family, Font};
 use iced::widget::overlay::menu;
@@ -34,6 +34,8 @@ pub struct TunerPalette {
     #[allow(dead_code)]
     pub success: Color,
     pub font: Font,
+    pub ui_mode: UiMode,
+    pub reactive_energy: f32,
 }
 
 impl TunerPalette {
@@ -85,12 +87,24 @@ impl TunerPalette {
             danger: Color::from_rgb8(239, 83, 96),
             success: Color::from_rgb8(62, 224, 152),
             font: Font::DEFAULT,
+            ui_mode: UiMode::Basic,
+            reactive_energy: 0.0,
         }
     }
 
     pub fn with_font(mut self, font: Font) -> Self {
         self.font = font;
         self
+    }
+
+    pub fn with_ui_mode(mut self, ui_mode: UiMode, reactive_energy: f32) -> Self {
+        self.ui_mode = ui_mode;
+        self.reactive_energy = reactive_energy.clamp(0.0, 1.0);
+        self
+    }
+
+    pub fn is_gradient(self) -> bool {
+        self.ui_mode == UiMode::Gradient
     }
 }
 
@@ -258,54 +272,105 @@ fn boost_vivid(r: f32, g: f32, b: f32) -> Color {
 }
 
 pub fn sheet_container(p: TunerPalette) -> impl Fn(&Theme) -> container::Style {
-    move |_| container::Style {
-        text_color: Some(p.text_primary),
-        background: Some(Background::Color(Color::from_rgb8(16, 16, 20))),
-        border: Border {
-            color: Color::TRANSPARENT,
-            width: 0.0,
-            radius: 18.0.into(),
-        },
-        ..Default::default()
+    move |_| {
+        let pulse = p.reactive_energy * 0.14;
+        let bg = if p.is_gradient() {
+            Color::from_rgba(
+                0.05 + p.accent.r * (0.04 + pulse * 0.25),
+                0.05 + p.accent.g * (0.04 + pulse * 0.25),
+                0.07 + p.accent.b * (0.04 + pulse * 0.25),
+                0.56,
+            )
+        } else {
+            Color::from_rgb8(16, 16, 20)
+        };
+        container::Style {
+            text_color: Some(p.text_primary),
+            background: Some(Background::Color(bg)),
+            border: Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: 18.0.into(),
+            },
+            ..Default::default()
+        }
     }
 }
 
 pub fn list_panel(p: TunerPalette, radius: f32) -> impl Fn(&Theme) -> container::Style {
-    move |_| container::Style {
-        text_color: Some(p.text_primary),
-        background: Some(Background::Color(Color::from_rgb8(24, 24, 30))),
-        border: Border {
-            color: Color::TRANSPARENT,
-            width: 0.0,
-            radius: radius.into(),
-        },
-        ..Default::default()
+    move |_| {
+        let pulse = p.reactive_energy * 0.12;
+        let bg = if p.is_gradient() {
+            Color::from_rgba(
+                0.08 + p.accent.r * (0.05 + pulse * 0.3),
+                0.08 + p.accent.g * (0.05 + pulse * 0.3),
+                0.10 + p.accent.b * (0.05 + pulse * 0.3),
+                0.52,
+            )
+        } else {
+            Color::from_rgb8(24, 24, 30)
+        };
+        container::Style {
+            text_color: Some(p.text_primary),
+            background: Some(Background::Color(bg)),
+            border: Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: radius.into(),
+            },
+            ..Default::default()
+        }
     }
 }
 
 pub fn drawer_container(p: TunerPalette) -> impl Fn(&Theme) -> container::Style {
-    move |_| container::Style {
-        text_color: Some(p.text_primary),
-        background: Some(Background::Color(Color::from_rgb8(18, 18, 22))),
-        border: Border {
-            color: Color::TRANSPARENT,
-            width: 0.0,
-            radius: 18.0.into(),
-        },
-        ..Default::default()
+    move |_| {
+        let pulse = p.reactive_energy * 0.16;
+        let bg = if p.is_gradient() {
+            Color::from_rgba(
+                0.06 + p.accent.r * (0.05 + pulse * 0.3),
+                0.06 + p.accent.g * (0.05 + pulse * 0.3),
+                0.08 + p.accent.b * (0.05 + pulse * 0.3),
+                0.62,
+            )
+        } else {
+            Color::from_rgb8(18, 18, 22)
+        };
+        container::Style {
+            text_color: Some(p.text_primary),
+            background: Some(Background::Color(bg)),
+            border: Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: 18.0.into(),
+            },
+            ..Default::default()
+        }
     }
 }
 
 pub fn surface_panel(p: TunerPalette, radius: f32) -> impl Fn(&Theme) -> container::Style {
-    move |_| container::Style {
-        text_color: Some(p.text_primary),
-        background: Some(Background::Color(Color::from_rgb8(28, 28, 35))),
-        border: Border {
-            color: Color::TRANSPARENT,
-            width: 0.0,
-            radius: radius.into(),
-        },
-        ..Default::default()
+    move |_| {
+        let bg = if p.is_gradient() {
+            Color::from_rgba(
+                0.09 + p.accent.r * 0.04,
+                0.09 + p.accent.g * 0.04,
+                0.12 + p.accent.b * 0.04,
+                0.56,
+            )
+        } else {
+            Color::from_rgb8(28, 28, 35)
+        };
+        container::Style {
+            text_color: Some(p.text_primary),
+            background: Some(Background::Color(bg)),
+            border: Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: radius.into(),
+            },
+            ..Default::default()
+        }
     }
 }
 
@@ -380,9 +445,16 @@ pub fn explicit_badge(p: TunerPalette) -> impl Fn(&Theme) -> container::Style {
 pub fn rail_button(p: TunerPalette, active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {
         let bg = if active {
-            Some(Background::Color(Color::from_rgba8(255, 255, 255, 0.12)))
+            if p.is_gradient() {
+                Some(Background::Color(Color {
+                    a: 0.22 + p.reactive_energy * 0.14,
+                    ..p.accent
+                }))
+            } else {
+                Some(Background::Color(Color::from_rgba8(255, 255, 255, 0.12)))
+            }
         } else if matches!(status, button::Status::Hovered) {
-            Some(Background::Color(Color::from_rgba8(255, 255, 255, 0.07)))
+            Some(Background::Color(Color::from_rgba8(255, 255, 255, 0.08)))
         } else {
             None
         };
@@ -394,8 +466,9 @@ pub fn rail_button(p: TunerPalette, active: bool) -> impl Fn(&Theme, button::Sta
                 p.text_secondary
             },
             border: Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
                 radius: 9.0.into(),
-                ..Default::default()
             },
             ..Default::default()
         }

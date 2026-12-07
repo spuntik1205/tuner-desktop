@@ -48,3 +48,5 @@ pub const REFRESH: &[u8] = br#"<svg viewBox="0 -960 960 960" fill="currentColor"
 pub const MINIMIZE: &[u8] = br#"<svg viewBox="0 -960 960 960" fill="currentColor"><path d="M240-120v-80h480v80H240Z"/></svg>"#;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub const MAXIMIZE: &[u8] = br#"<svg viewBox="0 -960 960 960" fill="currentColor"><path d="M200-120q-33 0-56.5-23.5T120-200v-560q0-33 23.5-56.5T200-840h560q33 0 56.5 23.5T840-760v560q0 33-23.5 56.5T760-120H200Zm0-80h560v-560H200v560Z"/></svg>"#;
+pub const EQUALIZER: &[u8] = br#"<svg viewBox="0 -960 960 960" fill="currentColor"><path d="M160-160v-320h120v320H160Zm260 0v-640h120v640H420Zm260 0v-440h120v440H680Z"/></svg>"#;
+pub const PIP: &[u8] = br#"<svg viewBox="0 -960 960 960" fill="currentColor"><path d="M160-160q-33 0-56.5-23.5T80-240v-480q0-33 23.5-56.5T160-800h640q33 0 56.5 23.5T880-720v480q0 33-23.5 56.5T800-160H160Zm0-80h640v-480H160v480Zm280-80h320v-200H440v200Zm-280 80v-480 480Z"/></svg>"#;

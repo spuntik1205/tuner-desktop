@@ -1,6 +1,7 @@
 mod app;
 mod audio;
 mod auth_window;
+mod discord_rpc;
 mod lyrics;
 mod media_keys;
 mod model;
@@ -16,6 +17,46 @@ fn load_app_icon() -> Option<window::Icon> {
     let resized = img.resize_exact(256, 256, image::imageops::FilterType::Lanczos3);
     let rgba = resized.to_rgba8();
     window::icon::from_rgba(rgba.into_raw(), 256, 256).ok()
+}
+
+pub fn main_window_settings() -> window::Settings {
+    #[allow(unused_mut)]
+    let mut win_settings = window::Settings {
+        size: Size::new(1260.0, 820.0),
+        min_size: Some(Size::new(780.0, 520.0)),
+        resizable: true,
+        position: window::Position::Centered,
+        decorations: !cfg!(target_os = "linux"),
+        transparent: cfg!(target_os = "linux"),
+        icon: load_app_icon(),
+        ..Default::default()
+    };
+    #[cfg(target_os = "linux")]
+    {
+        win_settings.platform_specific.application_id = "tuner".to_string();
+    }
+    win_settings
+}
+
+pub fn popup_window_settings() -> window::Settings {
+    #[allow(unused_mut)]
+    let mut win_settings = window::Settings {
+        size: Size::new(400.0, 168.0),
+        min_size: Some(Size::new(340.0, 148.0)),
+        max_size: Some(Size::new(560.0, 220.0)),
+        resizable: true,
+        position: window::Position::Centered,
+        decorations: false,
+        transparent: cfg!(target_os = "linux"),
+        level: window::Level::AlwaysOnTop,
+        icon: load_app_icon(),
+        ..Default::default()
+    };
+    #[cfg(target_os = "linux")]
+    {
+        win_settings.platform_specific.application_id = "tuner-mini".to_string();
+    }
+    win_settings
 }
 
 fn main() -> iced::Result {
@@ -40,32 +81,15 @@ fn main() -> iced::Result {
         )
         .init();
 
-    #[allow(unused_mut)]
-    let mut win_settings = window::Settings {
-        size: Size::new(1260.0, 820.0),
-        min_size: Some(Size::new(780.0, 520.0)),
-        resizable: true,
-        position: window::Position::Centered,
-        decorations: !cfg!(target_os = "linux"),
-        transparent: cfg!(target_os = "linux"),
-        icon: load_app_icon(),
-        ..Default::default()
-    };
-    #[cfg(target_os = "linux")]
-    {
-        win_settings.platform_specific.application_id = "tuner".to_string();
-    }
-
     let initial_settings = storage::load_settings(&storage::AppPaths::detect());
     let initial_font = ui::theme::resolve_ui_font(&initial_settings.ui_font);
 
-    iced::application(TunerApp::boot, TunerApp::update, TunerApp::view)
+    iced::daemon(TunerApp::boot, TunerApp::update, TunerApp::view)
         .title(TunerApp::title)
         .theme(TunerApp::theme)
         .style(TunerApp::style)
         .subscription(TunerApp::subscription)
         .default_font(initial_font)
-        .window(win_settings)
         .antialiasing(true)
         .run()
 }

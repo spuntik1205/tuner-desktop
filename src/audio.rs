@@ -1,4 +1,4 @@
-use crate::model::{StreamInfo, Track};
+use crate::model::{StreamInfo, Track, EQ_BANDS, EQ_FREQS};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Device, SampleFormat, Stream, StreamConfig};
 use parking_lot::{Condvar, Mutex};
@@ -48,6 +48,10 @@ pub enum AudioCommand {
     SetMuted(bool),
     SetNormalization(bool),
     SetCrossfadeSecs(u8),
+    SetEq {
+        enabled: bool,
+        gains: [f32; EQ_BANDS],
+    },
     SetOutputDevice(Option<String>),
     RefreshDevices,
     Shutdown,
@@ -424,6 +428,199 @@ fn spawn_chunk_downloader(
     });
 }
 
+const MAX_EQ_CHANNELS: usize = 8;
+
+#[derive(Debug, Clone, Copy)]
+struct BiquadCoeffs {
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+}
+
+impl Default for BiquadCoeffs {
+    fn default() -> Self {
+        Self {
+            b0: 1.0,
+            b1: 0.0,
+            b2: 0.0,
+            a1: 0.0,
+            a2: 0.0,
+        }
+    }
+}
+
+impl BiquadCoeffs {
+    fn identity() -> Self {
+        Self::default()
+    }
+
+    fn peaking(sample_rate: f32, freq: f32, q: f32, gain_db: f32) -> Self {
+        if gain_db.abs() < 0.05 || freq >= sample_rate * 0.48 {
+            return Self::identity();
+        }
+        let a = 10.0_f32.powf(gain_db / 40.0);
+        let w0 = 2.0 * std::f32::consts::PI * freq / sample_rate;
+        let cos_w0 = w0.cos();
+        let sin_w0 = w0.sin();
+        let alpha = sin_w0 / (2.0 * q);
+
+        let a0 = 1.0 + alpha / a;
+        Self {
+            b0: (1.0 + alpha * a) / a0,
+            b1: (-2.0 * cos_w0) / a0,
+            b2: (1.0 - alpha * a) / a0,
+            a1: (-2.0 * cos_w0) / a0,
+            a2: (1.0 - alpha / a) / a0,
+        }
+    }
+
+    fn low_shelf(sample_rate: f32, freq: f32, gain_db: f32) -> Self {
+        if gain_db.abs() < 0.05 || freq >= sample_rate * 0.48 {
+            return Self::identity();
+        }
+        let a = 10.0_f32.powf(gain_db / 40.0);
+        let w0 = 2.0 * std::f32::consts::PI * freq / sample_rate;
+        let cos_w0 = w0.cos();
+        let sin_w0 = w0.sin();
+        let alpha = sin_w0 / 2.0 * std::f32::consts::SQRT_2;
+        let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
+
+        let a0 = (a + 1.0) + (a - 1.0) * cos_w0 + two_sqrt_a_alpha;
+        Self {
+            b0: (a * ((a + 1.0) - (a - 1.0) * cos_w0 + two_sqrt_a_alpha)) / a0,
+            b1: (2.0 * a * ((a - 1.0) - (a + 1.0) * cos_w0)) / a0,
+            b2: (a * ((a + 1.0) - (a - 1.0) * cos_w0 - two_sqrt_a_alpha)) / a0,
+            a1: (-2.0 * ((a - 1.0) + (a + 1.0) * cos_w0)) / a0,
+            a2: ((a + 1.0) + (a - 1.0) * cos_w0 - two_sqrt_a_alpha) / a0,
+        }
+    }
+
+    fn high_shelf(sample_rate: f32, freq: f32, gain_db: f32) -> Self {
+        if gain_db.abs() < 0.05 || freq >= sample_rate * 0.48 {
+            return Self::identity();
+        }
+        let a = 10.0_f32.powf(gain_db / 40.0);
+        let w0 = 2.0 * std::f32::consts::PI * freq / sample_rate;
+        let cos_w0 = w0.cos();
+        let sin_w0 = w0.sin();
+        let alpha = sin_w0 / 2.0 * std::f32::consts::SQRT_2;
+        let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
+
+        let a0 = (a + 1.0) - (a - 1.0) * cos_w0 + two_sqrt_a_alpha;
+        Self {
+            b0: (a * ((a + 1.0) + (a - 1.0) * cos_w0 + two_sqrt_a_alpha)) / a0,
+            b1: (-2.0 * a * ((a - 1.0) + (a + 1.0) * cos_w0)) / a0,
+            b2: (a * ((a + 1.0) + (a - 1.0) * cos_w0 - two_sqrt_a_alpha)) / a0,
+            a1: (2.0 * ((a - 1.0) - (a + 1.0) * cos_w0)) / a0,
+            a2: ((a + 1.0) - (a - 1.0) * cos_w0 - two_sqrt_a_alpha) / a0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct BiquadState {
+    z1: f32,
+    z2: f32,
+}
+
+impl BiquadState {
+    #[inline]
+    fn process(&mut self, c: &BiquadCoeffs, x: f32) -> f32 {
+        let y = c.b0 * x + self.z1;
+        self.z1 = c.b1 * x - c.a1 * y + self.z2;
+        self.z2 = c.b2 * x - c.a2 * y;
+        y
+    }
+}
+
+struct EqualizerBank {
+    enabled: bool,
+    gains: [f32; EQ_BANDS],
+    preamp: f32,
+    sample_rate: u32,
+    coeffs: [BiquadCoeffs; EQ_BANDS],
+    states: [[BiquadState; EQ_BANDS]; MAX_EQ_CHANNELS],
+}
+
+impl EqualizerBank {
+    fn new() -> Self {
+        Self {
+            enabled: false,
+            gains: [0.0; EQ_BANDS],
+            preamp: 1.0,
+            sample_rate: 48_000,
+            coeffs: [BiquadCoeffs::identity(); EQ_BANDS],
+            states: [[BiquadState::default(); EQ_BANDS]; MAX_EQ_CHANNELS],
+        }
+    }
+
+    fn set_sample_rate(&mut self, sample_rate: u32) {
+        let sr = sample_rate.max(8_000);
+        if self.sample_rate != sr {
+            self.sample_rate = sr;
+            self.recompute();
+            self.reset();
+        }
+    }
+
+    fn configure(&mut self, enabled: bool, gains: [f32; EQ_BANDS]) {
+        self.enabled = enabled;
+        self.gains = gains;
+        let max_boost = gains.iter().copied().fold(0.0_f32, f32::max);
+        self.preamp = if enabled && max_boost > 0.1 {
+            10.0_f32.powf(-max_boost * 0.70 / 20.0)
+        } else {
+            1.0
+        };
+        self.recompute();
+    }
+
+    fn reset(&mut self) {
+        self.states = [[BiquadState::default(); EQ_BANDS]; MAX_EQ_CHANNELS];
+    }
+
+    fn recompute(&mut self) {
+        let sr = self.sample_rate as f32;
+        for (i, &freq) in EQ_FREQS.iter().enumerate() {
+            let db = self.gains[i].clamp(-12.0, 12.0);
+            self.coeffs[i] = if i == 0 {
+                BiquadCoeffs::low_shelf(sr, freq, db)
+            } else if i + 1 == EQ_BANDS {
+                BiquadCoeffs::high_shelf(sr, freq, db)
+            } else {
+                BiquadCoeffs::peaking(sr, freq, 1.41, db)
+            };
+        }
+    }
+
+    #[inline]
+    fn process(&mut self, ch: usize, sample: f32) -> f32 {
+        if !self.enabled || ch >= MAX_EQ_CHANNELS {
+            return sample;
+        }
+        let mut x = sample * self.preamp;
+        for band in 0..EQ_BANDS {
+            if self.gains[band].abs() >= 0.05 {
+                x = self.states[ch][band].process(&self.coeffs[band], x);
+            }
+        }
+        x
+    }
+}
+
+#[inline]
+fn soft_limit(x: f32) -> f32 {
+    let ax = x.abs();
+    if ax <= 0.85 {
+        x
+    } else {
+        let excess = (ax - 0.85) / 0.14;
+        x.signum() * (0.85 + 0.14 * excess.tanh())
+    }
+}
+
 struct OutputMixerState {
     active: VecDeque<f32>,
     fading: VecDeque<f32>,
@@ -435,6 +632,7 @@ struct OutputMixerState {
     played_frames: u64,
     track_gain: f32,
     normalize: bool,
+    eq: EqualizerBank,
     spectrum_window: VecDeque<f32>,
 }
 
@@ -451,6 +649,7 @@ impl OutputMixerState {
             played_frames: 0,
             track_gain: 1.0,
             normalize: true,
+            eq: EqualizerBank::new(),
             spectrum_window: VecDeque::with_capacity(1024),
         }
     }
@@ -504,11 +703,7 @@ impl OutputMixerState {
                 }
             };
 
-            mixed *= gain;
-            // Soft safety limiter
-            if mixed > 0.98 || mixed < -0.98 {
-                mixed = mixed.tanh();
-            }
+            mixed = soft_limit(self.eq.process(ch_idx, mixed) * gain);
             *sample = mixed;
 
             frame_sum += mixed;
@@ -972,6 +1167,9 @@ fn run_audio_engine(
     let mixer = Arc::new(Mutex::new(OutputMixerState::new()));
     let mut selected_device: Option<String> = None;
     let mut output = open_cpal_output(None, mixer.clone()).ok();
+    if let Some(o) = output.as_ref() {
+        mixer.lock().eq.set_sample_rate(o.sample_rate);
+    }
     let _ = evt_tx.send(AudioEvent::DevicesUpdated(list_output_devices()));
 
     if output.is_none() {
@@ -1012,10 +1210,14 @@ fn run_audio_engine(
                 AudioCommand::SetCrossfadeSecs(secs) => {
                     crossfade_secs = secs.min(10);
                 }
+                AudioCommand::SetEq { enabled, gains } => {
+                    mixer.lock().eq.configure(enabled, gains);
+                }
                 AudioCommand::SetOutputDevice(dev_name) => {
                     selected_device = dev_name;
                     match open_cpal_output(selected_device.as_deref(), mixer.clone()) {
                         Ok(new_out) => {
+                            mixer.lock().eq.set_sample_rate(new_out.sample_rate);
                             output = Some(new_out);
                         }
                         Err(e) => {
@@ -1140,7 +1342,8 @@ fn run_audio_engine(
                             let ch = output.as_ref().map(|o| o.channels).unwrap_or(2);
                             m.fading = std::mem::take(&mut m.active);
                             m.fade_pos = 0;
-                            m.fade_total = usize::from(crossfade_secs) * sr as usize * ch;
+                            let requested = usize::from(crossfade_secs) * sr as usize * ch;
+                            m.fade_total = requested.min(m.fading.len()).max(1);
                         } else {
                             m.active.clear();
                             m.fading.clear();
@@ -1191,7 +1394,11 @@ fn run_audio_engine(
                 (m.paused, m.active.len())
             };
 
-            let target_buffer_samples = (dst_rate as usize / 2) * dst_channels;
+            let target_buffer_samples = if crossfade_secs > 0 {
+                (usize::from(crossfade_secs) + 1) * dst_rate as usize * dst_channels
+            } else {
+                (dst_rate as usize / 2) * dst_channels
+            };
             if !is_paused && !dec.eof_reached && queued_samples < target_buffer_samples {
                 match dec.decode_next_resampled(
                     dst_rate,
@@ -1213,7 +1420,12 @@ fn run_audio_engine(
 
             if dec.eof_reached && !finished_sent.load(Ordering::Relaxed) {
                 let remaining = mixer.lock().active.len();
-                if remaining == 0 {
+                let trigger_samples = if crossfade_secs > 0 {
+                    usize::from(crossfade_secs) * dst_rate as usize * dst_channels
+                } else {
+                    0
+                };
+                if remaining <= trigger_samples {
                     finished_sent.store(true, Ordering::Relaxed);
                     let tid = dec.track.id.clone();
                     let _ = evt_tx.send(AudioEvent::TrackFinished(tid));
@@ -1242,5 +1454,53 @@ fn run_audio_engine(
         if !did_decode {
             thread::sleep(Duration::from_millis(12));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn equalizer_bypasses_when_disabled_or_flat() {
+        let mut eq = EqualizerBank::new();
+        eq.configure(false, [6.0; EQ_BANDS]);
+        assert!((eq.process(0, 0.42) - 0.42).abs() < 1e-6);
+
+        eq.configure(true, [0.0; EQ_BANDS]);
+        assert!((eq.process(0, -0.35) - (-0.35)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn equalizer_boosts_low_frequency_sine_wave() {
+        let mut eq = EqualizerBank::new();
+        eq.set_sample_rate(48_000);
+        let mut gains = [0.0; EQ_BANDS];
+        gains[0] = 6.0;
+        gains[1] = 6.0;
+        eq.configure(true, gains);
+
+        let freq = 60.0_f32;
+        let mut in_energy = 0.0_f32;
+        let mut out_energy = 0.0_f32;
+        for n in 0..4800 {
+            let x = (2.0 * std::f32::consts::PI * freq * n as f32 / 48_000.0).sin() * 0.25;
+            let y = eq.process(0, x);
+            if n >= 2400 {
+                in_energy += x * x;
+                out_energy += y * y;
+            }
+        }
+        assert!(out_energy > in_energy * 1.3);
+    }
+
+    #[test]
+    fn soft_limit_is_continuous_and_bounded() {
+        assert!((soft_limit(0.84) - 0.84).abs() < 1e-6);
+        let below = soft_limit(0.8499);
+        let above = soft_limit(0.8501);
+        assert!((above - below).abs() < 0.001);
+        assert!(soft_limit(3.0) < 1.0);
+        assert!(soft_limit(-3.0) > -1.0);
     }
 }

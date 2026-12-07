@@ -2,9 +2,12 @@ use crate::app::{AuthState, LibraryTab, Message, RightPanel, Route, ToastKind, T
 use crate::audio::PlaybackStatus;
 use crate::model::{
     format_millis, format_seconds, AccentMode, AlbumSummary, ArtistSummary, AudioQuality,
-    PlaylistSummary, RepeatMode, SearchCategory, ShelfItem, Track,
+    EqPreset, PlaylistSummary, RepeatMode, SearchCategory, ShelfItem, Track, UiMode, EQ_BANDS,
+    EQ_LABELS,
 };
-use crate::ui::canvas::{AmbientBackdrop, AnimatedToggle, SpectrumVisualizer};
+use crate::ui::canvas::{
+    AmbientBackdrop, AnimatedToggle, EqualizerCurveCanvas, SpectrumVisualizer,
+};
 use crate::ui::icons;
 use crate::ui::theme::{
     accent_button, accent_progress_bar, card_button, chip_button,
@@ -17,7 +20,7 @@ use iced::font::{Font, Weight};
 use iced::widget::mouse_area;
 use iced::widget::{
     button, canvas, column, container, image, pick_list, progress_bar, rich_text, row, rule,
-    scrollable, slider, space, span, stack, text, text_input,
+    scrollable, slider, space, span, stack, text, text_input, vertical_slider,
 };
 use iced::{Alignment, Background, Border, Color, ContentFit, Element, Length, Padding};
 
@@ -99,6 +102,7 @@ pub fn root_layout<'a>(app: &'a TunerApp, p: TunerPalette) -> Element<'a, Messag
             let drawer = match panel {
                 RightPanel::Lyrics => lyrics_drawer(app, p),
                 RightPanel::Queue => queue_drawer(app, p),
+                RightPanel::Equalizer => equalizer_drawer(app, p),
             };
             workspace = workspace.push(
                 container(drawer)
@@ -118,15 +122,16 @@ pub fn root_layout<'a>(app: &'a TunerApp, p: TunerPalette) -> Element<'a, Messag
                 left: 6.0,
             });
 
-        if !app.displayed_cinema {
-            if let Some(overlay) = build_toast() {
-                return stack![base, overlay]
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .into();
-            }
-        }
-        base.into()
+        let toast_slot: Element<'a, Message> = if !app.displayed_cinema {
+            build_toast().unwrap_or_else(|| space::horizontal().width(0).height(0).into())
+        } else {
+            space::horizontal().width(0).height(0).into()
+        };
+
+        stack![base, toast_slot]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
     };
 
     if app.displayed_cinema {
@@ -2221,6 +2226,30 @@ fn settings_view<'a>(app: &'a TunerApp, p: TunerPalette) -> Element<'a, Message>
                 ),
                 p,
             ),
+            setting_row(
+                "10-Band Equalizer",
+                &if app.settings.eq_enabled {
+                    format!("Active ({})", app.settings.eq_preset.label())
+                } else {
+                    "Off — adjust 31 Hz to 16 kHz bands & presets".to_string()
+                },
+                row![
+                    animated_toggler(
+                        app.settings.eq_enabled,
+                        app.toggle_anims[ToggleKey::EqEnabled as usize],
+                        p,
+                        Message::ToggleEqEnabled,
+                    ),
+                    button(text("Open Equalizer").font(p.font).size(12))
+                        .on_press(Message::ToggleRightPanel(RightPanel::Equalizer))
+                        .padding([6, 12])
+                        .style(hero_glass_button(p, false, 8.0)),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center)
+                .into(),
+                p,
+            ),
         ]
         .spacing(12),
     )
@@ -2286,6 +2315,21 @@ fn settings_view<'a>(app: &'a TunerApp, p: TunerPalette) -> Element<'a, Message>
         column![
             section_heading("Appearance & Discovery", p),
             setting_row(
+                "UI Mode",
+                "Basic dark surfaces or Gradient reactive colors matching Fullscreen Lyrics",
+                pick_list(
+                    &UiMode::ALL[..],
+                    Some(app.settings.ui_mode),
+                    Message::SetUiMode,
+                )
+                .font(p.font)
+                .padding([8, 12])
+                .style(dark_pick_list(p))
+                .menu_style(dark_pick_list_menu(p))
+                .into(),
+                p,
+            ),
+            setting_row(
                 "App Font",
                 "Uses your system default font by default, or pick a custom font family",
                 pick_list(
@@ -2315,6 +2359,30 @@ fn settings_view<'a>(app: &'a TunerApp, p: TunerPalette) -> Element<'a, Message>
                 p,
             ),
             setting_row(
+                "Pop-Up Mini Player",
+                "Open a compact, always-on-top mini player window",
+                column![
+                    animated_toggler(
+                        app.popup_window_id.is_some(),
+                        app.toggle_anims[ToggleKey::PopupPlayer as usize],
+                        p,
+                        |_| Message::TogglePopupPlayer,
+                    ),
+                ]
+                .into(),
+                p,
+            ),
+            if app.popup_window_id.is_some() && is_wayland_session() {
+                Element::from(
+                    text("Wayland cannot force Always On Top — pin this window in your desktop environment's settings.")
+                        .font(p.font)
+                        .size(11)
+                        .color(Color::from_rgb8(248, 204, 96)),
+                )
+            } else {
+                space::horizontal().width(0).height(0).into()
+            },
+            setting_row(
                 "Fullscreen Ambient Backdrop",
                 "Render cover-reactive atmospheric glow in Fullscreen Lyrics mode",
                 animated_toggler(
@@ -2333,6 +2401,17 @@ fn settings_view<'a>(app: &'a TunerApp, p: TunerPalette) -> Element<'a, Message>
                     app.toggle_anims[ToggleKey::Visualizer as usize],
                     p,
                     Message::ToggleVisualizer,
+                ),
+                p,
+            ),
+            setting_row(
+                "Discord Activity",
+                "Show your currently playing track on Discord",
+                animated_toggler(
+                    app.settings.discord_rpc_enabled,
+                    app.toggle_anims[ToggleKey::DiscordRpc as usize],
+                    p,
+                    Message::ToggleDiscordRpc,
                 ),
                 p,
             ),
@@ -2520,6 +2599,7 @@ fn settings_view<'a>(app: &'a TunerApp, p: TunerPalette) -> Element<'a, Message>
 
     scrollable(content)
         .id(app.settings_scroll_id.clone())
+        .on_scroll(|vp| Message::SettingsScrolled(vp.absolute_offset().y))
         .height(Length::Fill)
         .direction(scrollable::Direction::Vertical(slim_scrollbar()))
         .style(dark_scrollable(p))
@@ -2564,6 +2644,123 @@ fn lyrics_drawer<'a>(app: &'a TunerApp, p: TunerPalette) -> Element<'a, Message>
             header,
             rule::horizontal(1),
             body,
+        ]
+        .spacing(10),
+    )
+    .width(340)
+    .height(Length::Fill)
+    .padding(14)
+    .style(drawer_container(p))
+    .into()
+}
+
+fn equalizer_drawer<'a>(app: &'a TunerApp, p: TunerPalette) -> Element<'a, Message> {
+    let header = row![
+        icons::icon(icons::EQUALIZER, 16.0, p.accent),
+        text("Equalizer").size(15).font(Font {
+            weight: Weight::Semibold,
+            ..p.font
+        }),
+        space::horizontal(),
+        animated_toggler(
+            app.settings.eq_enabled,
+            app.toggle_anims[ToggleKey::EqEnabled as usize],
+            p,
+            Message::ToggleEqEnabled,
+        ),
+        button(icons::icon(icons::CLOSE, 14.0, p.text_secondary))
+            .on_press(Message::ToggleRightPanel(RightPanel::Equalizer))
+            .padding(5)
+            .style(ghost_button(p, false)),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+
+    let preset_row = row![
+        pick_list(
+            &EqPreset::ALL[..],
+            Some(app.settings.eq_preset),
+            Message::SetEqPreset,
+        )
+        .font(p.font)
+        .padding([6, 10])
+        .width(Length::Fill)
+        .style(dark_pick_list(p))
+        .menu_style(dark_pick_list_menu(p)),
+        button(text("Reset").font(p.font).size(11))
+            .on_press(Message::ResetEq)
+            .padding([6, 10])
+            .style(hero_glass_button(p, false, 8.0)),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+
+    let curve_canvas = container(
+        canvas(EqualizerCurveCanvas {
+            gains: app.settings.eq_gains,
+            bands: app.smooth_spectrum,
+            enabled: app.settings.eq_enabled,
+            primary: p.accent,
+            secondary: p.accent_secondary,
+            energy: p.reactive_energy,
+            gradient_mode: p.is_gradient(),
+        })
+        .width(Length::Fill)
+        .height(112),
+    )
+    .style(surface_panel(p, 10.0));
+
+    let slider_fill = if app.settings.eq_enabled {
+        p.accent
+    } else {
+        Color::from_rgba8(255, 255, 255, 0.30)
+    };
+
+    let mut sliders_row = row![].spacing(4).align_y(Alignment::Center);
+    for idx in 0..EQ_BANDS {
+        let db = app.settings.eq_gains[idx];
+        let band_col = column![
+            text(format!("{db:+.0}"))
+                .font(p.font)
+                .size(10)
+                .color(if db.abs() > 0.1 && app.settings.eq_enabled {
+                    p.accent
+                } else {
+                    p.text_muted
+                }),
+            vertical_slider(-12.0_f32..=12.0_f32, db, move |v| Message::SetEqBand {
+                band: idx,
+                db: v,
+            })
+            .step(0.5_f32)
+            .height(Length::Fill)
+            .style(track_slider(slider_fill, 5.0)),
+            text(EQ_LABELS[idx])
+                .font(p.font)
+                .size(10)
+                .color(p.text_secondary),
+        ]
+        .spacing(6)
+        .align_x(Alignment::Center)
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+        sliders_row = sliders_row.push(band_col);
+    }
+
+    let sliders_panel = container(sliders_row)
+        .padding([12, 8])
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(surface_panel(p, 12.0));
+
+    container(
+        column![
+            header,
+            rule::horizontal(1),
+            preset_row,
+            curve_canvas,
+            sliders_panel,
         ]
         .spacing(10),
     )
@@ -3087,18 +3284,18 @@ fn lyrics_body<'a>(
                 .map(|w| {
                     let sung = eff_ms >= w.start_ms;
                     let current_word = eff_ms >= w.start_ms && eff_ms <= w.end_ms;
-                    let word_col = if stage_mode {
+                    let word_col = if stage_mode || p.is_gradient() {
                         if current_word || sung {
                             Color::WHITE
                         } else {
-                            Color::from_rgba8(255, 255, 255, 0.45)
+                            Color::from_rgba8(255, 255, 255, 0.42)
                         }
                     } else if current_word {
                         p.accent
                     } else if sung {
                         Color::WHITE
                     } else {
-                        Color::from_rgba8(255, 255, 255, 0.45)
+                        Color::from_rgba8(255, 255, 255, 0.42)
                     };
                     span::<(), Font>(&w.text)
                         .color(word_col)
@@ -3115,9 +3312,9 @@ fn lyrics_body<'a>(
             let line_col = if is_active {
                 Color::WHITE
             } else if is_past {
-                Color::from_rgba8(255, 255, 255, if stage_mode { 0.28 } else { 0.40 })
+                Color::from_rgba8(255, 255, 255, 0.28)
             } else if is_synced {
-                Color::from_rgba8(255, 255, 255, if stage_mode { 0.34 } else { 0.56 })
+                Color::from_rgba8(255, 255, 255, 0.36)
             } else {
                 p.text_secondary
             };
@@ -3144,9 +3341,13 @@ fn lyrics_body<'a>(
                     .padding([if stage_mode { 6 } else { 4 }, 8])
                     .style(move |_, status| button::Style {
                         background: if !stage_mode && is_active {
-                            Some(Background::Color(Color { a: 0.14, ..p.accent }))
+                            Some(Background::Color(if p.is_gradient() {
+                                Color::from_rgba8(255, 255, 255, 0.14)
+                            } else {
+                                Color { a: 0.22, ..p.accent }
+                            }))
                         } else if matches!(status, button::Status::Hovered) {
-                            Some(Background::Color(Color::from_rgba8(255, 255, 255, 0.05)))
+                            Some(Background::Color(Color::from_rgba8(255, 255, 255, 0.06)))
                         } else {
                             None
                         },
@@ -3285,7 +3486,7 @@ fn player_bar_view<'a>(app: &'a TunerApp, p: TunerPalette) -> Element<'a, Messag
             icons::SHUFFLE,
             14.0,
             if app.shuffle_enabled {
-                p.brand_mint
+                p.accent
             } else {
                 p.text_secondary
             }
@@ -3309,7 +3510,7 @@ fn player_bar_view<'a>(app: &'a TunerApp, p: TunerPalette) -> Element<'a, Messag
             repeat_icon,
             14.0,
             if app.repeat_mode != RepeatMode::Off {
-                p.brand_mint
+                p.accent
             } else {
                 p.text_secondary
             }
@@ -3349,7 +3550,7 @@ fn player_bar_view<'a>(app: &'a TunerApp, p: TunerPalette) -> Element<'a, Messag
             .step(0.001_f32)
             .on_release(Message::SeekReleased)
             .width(Length::Fill)
-            .style(track_slider(p.brand_mint, 5.0)),
+            .style(track_slider(p.accent, 5.0)),
         text(duration_label).font(p.font)
             .size(11)
             .color(p.text_muted),
@@ -3381,10 +3582,27 @@ fn player_bar_view<'a>(app: &'a TunerApp, p: TunerPalette) -> Element<'a, Messag
     right_controls = right_controls
         .push(
             button(icons::icon(
+                icons::EQUALIZER,
+                16.0,
+                if app.right_panel == Some(RightPanel::Equalizer) || app.settings.eq_enabled {
+                    p.accent
+                } else {
+                    p.text_secondary
+                },
+            ))
+            .on_press(Message::ToggleRightPanel(RightPanel::Equalizer))
+            .padding(6)
+            .style(ghost_button(
+                p,
+                app.right_panel == Some(RightPanel::Equalizer),
+            )),
+        )
+        .push(
+            button(icons::icon(
                 icons::LYRICS,
                 16.0,
                 if app.right_panel == Some(RightPanel::Lyrics) {
-                    p.brand_mint
+                    p.accent
                 } else {
                     p.text_secondary
                 },
@@ -3398,7 +3616,7 @@ fn player_bar_view<'a>(app: &'a TunerApp, p: TunerPalette) -> Element<'a, Messag
                 icons::QUEUE,
                 16.0,
                 if app.right_panel == Some(RightPanel::Queue) {
-                    p.brand_mint
+                    p.accent
                 } else {
                     p.text_secondary
                 },
@@ -3429,14 +3647,28 @@ fn player_bar_view<'a>(app: &'a TunerApp, p: TunerPalette) -> Element<'a, Messag
             )
             .step(0.01_f32)
             .width(86)
-            .style(track_slider(p.brand_mint, 4.5)),
+            .style(track_slider(p.accent, 4.5)),
+        )
+        .push(
+            button(icons::icon(
+                icons::PIP,
+                15.0,
+                if app.popup_window_id.is_some() {
+                    p.accent
+                } else {
+                    p.text_secondary
+                },
+            ))
+            .on_press(Message::TogglePopupPlayer)
+            .padding(6)
+            .style(ghost_button(p, app.popup_window_id.is_some())),
         )
         .push(
             button(icons::icon(
                 icons::EXPAND,
                 15.0,
                 if app.cinema_mode {
-                    p.brand_mint
+                    p.accent
                 } else {
                     p.text_secondary
                 },
@@ -3464,6 +3696,151 @@ fn player_bar_view<'a>(app: &'a TunerApp, p: TunerPalette) -> Element<'a, Messag
     })
     .style(player_bar_container(p))
     .into()
+}
+
+pub fn popup_player_view<'a>(app: &'a TunerApp, p: TunerPalette) -> Element<'a, Message> {
+    let top_drag = mouse_area(
+        row![
+            space::horizontal(),
+            button(icons::icon(icons::CLOSE, 13.0, p.text_secondary))
+                .on_press(Message::ClosePopupPlayer)
+                .padding(3)
+                .style(ghost_button(p, false)),
+        ]
+        .align_y(Alignment::Center)
+        .padding([2, 4]),
+    )
+    .on_press(Message::DragPopupWindow);
+
+    let (title_str, artist_str, thumb_url, liked) = if let Some(track) = &app.current_track {
+        (
+            track.title.clone(),
+            track.artist_line(),
+            track.thumbnail_url.as_deref(),
+            app.library.is_liked(&track.id),
+        )
+    } else {
+        (
+            "Nothing playing".to_string(),
+            "Pick a track in Tuner".to_string(),
+            None,
+            false,
+        )
+    };
+
+    let cover = cover_box(app, p, thumb_url, &title_str, 58.0, 10.0);
+
+    let is_playing = app.status == PlaybackStatus::Playing;
+    let play_icon = if is_playing { icons::PAUSE } else { icons::PLAY };
+
+    let transport = row![
+        button(icons::icon(
+            if liked {
+                icons::HEART_FILLED
+            } else {
+                icons::HEART_OUTLINE
+            },
+            14.0,
+            if liked { p.accent } else { p.text_secondary },
+        ))
+        .on_press_maybe(app.current_track.as_ref().map(|t| Message::ToggleLike(t.clone())))
+        .padding(5)
+        .style(ghost_button(p, false)),
+        button(icons::icon(icons::PREV, 16.0, p.text_primary))
+            .on_press(Message::PrevTrack)
+            .padding(5)
+            .style(ghost_button(p, false)),
+        button(icons::icon(play_icon, 16.0, p.accent_fg))
+            .on_press(Message::TogglePlayPause)
+            .padding(7)
+            .style(solid_pill_button(p.accent, p.accent_fg, 999.0)),
+        button(icons::icon(icons::NEXT, 16.0, p.text_primary))
+            .on_press(Message::NextTrack)
+            .padding(5)
+            .style(ghost_button(p, false)),
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center);
+
+    let current_frac = if let Some(preview) = app.seeking_preview {
+        preview
+    } else if app.duration_ms > 0 {
+        (app.smooth_position_ms as f32 / app.duration_ms as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let display_ms = if let Some(preview) = app.seeking_preview {
+        (f64::from(preview) * app.duration_ms as f64) as u64
+    } else {
+        app.smooth_position_ms as u64
+    };
+    let duration_label = if app.duration_ms > 0 {
+        format_millis(app.duration_ms)
+    } else if app.current_track.is_some() {
+        "--:--".to_string()
+    } else {
+        "0:00".to_string()
+    };
+
+    let seek_row = row![
+        text(format_millis(display_ms))
+            .font(p.font)
+            .size(10)
+            .color(p.text_muted),
+        slider(0.0..=1.0, current_frac, Message::SeekChanged)
+            .step(0.001_f32)
+            .on_release(Message::SeekReleased)
+            .width(Length::Fill)
+            .style(track_slider(p.accent, 4.5)),
+        text(duration_label)
+            .font(p.font)
+            .size(10)
+            .color(p.text_muted),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+
+    let main_row = row![
+        cover,
+        column![
+            text(title_str)
+                .size(14)
+                .font(Font {
+                    weight: Weight::Semibold,
+                    ..p.font
+                })
+                .color(p.text_primary),
+            text(artist_str)
+                .font(p.font)
+                .size(12)
+                .color(p.text_secondary),
+        ]
+        .spacing(2)
+        .width(Length::Fill),
+        transport,
+    ]
+    .spacing(12)
+    .align_y(Alignment::Center);
+
+    column![top_drag, main_row, seek_row]
+        .spacing(8)
+        .padding([8, 14])
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+}
+
+fn is_wayland_session() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::env::var("XDG_SESSION_TYPE")
+            .is_ok_and(|v| v.eq_ignore_ascii_case("wayland"))
+            || std::env::var_os("WAYLAND_DISPLAY").is_some()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
 }
 
 pub fn add_to_playlist_modal<'a>(

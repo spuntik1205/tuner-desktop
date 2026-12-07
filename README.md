@@ -13,19 +13,24 @@
 - Home feed, search, library (liked songs, albums, artists, playlists), radio, and local playlists
 - Synced lyrics, including word-by-word, with a YouTube Music fallback, a timing offset, and a fullscreen lyrics view
 - Sign in through a webview window, Google device-code OAuth, or a `cookies.txt` import
-- Audio decoding with symphonia, output device selection, loudness normalization, crossfade, disk caching, and a spectrum visualizer
+- Audio decoding with symphonia, 10-band biquad equalizer with presets, output device selection, loudness normalization, crossfade, disk caching, and a spectrum visualizer
 - Media key support through MPRIS (Linux) and SMTC (Windows)
-- Pick any installed system font and one of a few accent colors
+- Basic & reactive Gradient UI modes, system font selection, accent presets, and an always-on-top Pop-Up Mini Player window
+- Discord Rich Presence status showing what you're currently playing
 
 ## Screenshots
 
-| Home | Lyrics Panel |
+| Home | Home (Gradient) |
 | --- | --- |
-| ![Main Player](assets/main.png) | ![Main Player with Lyrics](assets/main-with-lyrics.png) |
+| ![Main Player](assets/main.png) | ![Main Player Gradient](assets/main-gradient.png) |
 
-| Fullscreen Lyrics | Sign In |
+| Lyrics Panel | Lyrics Panel (Gradient) |
 | --- | --- |
-| ![Fullscreen Lyrics](assets/lyrics-fullscreen.png) | ![Sign In](assets/signin.png) |
+| ![Main Player with Lyrics](assets/main-with-lyrics.png) | ![Main Player with Lyrics Gradient](assets/main-with-lyrics-gradient.png) |
+
+| Fullscreen Lyrics | Sign In | Sign In (Gradient) |
+| --- | --- | --- |
+| ![Fullscreen Lyrics](assets/lyrics-fullscreen.png) | ![Sign In](assets/signin.png) | ![Sign In Gradient](assets/signin-gradient.png) |
 
 ## Install
 
