@@ -3,7 +3,13 @@ use reqwest::Client;
 use serde::Deserialize;
 use std::time::Duration;
 
-const USER_AGENT: &str = "Tuner/0.1.0 (https://github.com/tuner-app)";
+const USER_AGENT: &str = concat!(
+    "Tuner/",
+    env!("CARGO_PKG_VERSION"),
+    " (",
+    env!("CARGO_PKG_REPOSITORY"),
+    ")"
+);
 
 #[derive(Debug, Clone)]
 pub struct LyricsClient {
@@ -144,6 +150,25 @@ impl LyricsClient {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TextMatch {
+    Exact,
+    Partial,
+    None,
+}
+
+fn text_match(a: &str, b: &str) -> TextMatch {
+    if a.is_empty() || b.is_empty() {
+        TextMatch::None
+    } else if a == b {
+        TextMatch::Exact
+    } else if a.contains(b) || b.contains(a) {
+        TextMatch::Partial
+    } else {
+        TextMatch::None
+    }
+}
+
 fn pick_best_candidate(
     candidates: Vec<LrcLibRecord>,
     target_title: &str,
@@ -155,7 +180,22 @@ fn pick_best_candidate(
 
     candidates
         .into_iter()
-        .map(|rec| {
+        .filter_map(|rec| {
+            // Lyrics for a different song are worse than none: the title has to
+            // match, plus either the artist or the duration.
+            let rec_title = normalize_text(rec.track_name.as_deref().unwrap_or(""));
+            let rec_artist = normalize_text(rec.artist_name.as_deref().unwrap_or(""));
+            let title_match = text_match(&rec_title, &norm_title);
+            let artist_match = text_match(&rec_artist, &norm_artist);
+            let duration_diff = duration_secs
+                .zip(rec.duration)
+                .map(|(target, found)| (f64::from(target) - found).abs());
+            if title_match == TextMatch::None
+                || (artist_match == TextMatch::None && !duration_diff.is_some_and(|d| d <= 3.0))
+            {
+                return None;
+            }
+
             let mut score: i32 = 0;
             if rec.has_word_sync.unwrap_or(false) && rec.lyricsfile.is_some() {
                 score += 45;
@@ -168,24 +208,17 @@ fn pick_best_candidate(
                 score -= 100;
             }
 
-            let rec_title = normalize_text(rec.track_name.as_deref().unwrap_or(""));
-            if rec_title == norm_title {
-                score += 40;
-            } else if rec_title.contains(&norm_title) || norm_title.contains(&rec_title) {
-                score += 20;
-            }
-
-            let rec_artist = normalize_text(rec.artist_name.as_deref().unwrap_or(""));
-            if rec_artist == norm_artist {
-                score += 35;
-            } else if !norm_artist.is_empty()
-                && (rec_artist.contains(&norm_artist) || norm_artist.contains(&rec_artist))
-            {
-                score += 18;
-            }
-
-            if let (Some(target_d), Some(rec_d)) = (duration_secs, rec.duration) {
-                let diff = (f64::from(target_d) - rec_d).abs();
+            score += match title_match {
+                TextMatch::Exact => 40,
+                TextMatch::Partial => 20,
+                TextMatch::None => 0,
+            };
+            score += match artist_match {
+                TextMatch::Exact => 35,
+                TextMatch::Partial => 18,
+                TextMatch::None => 0,
+            };
+            if let Some(diff) = duration_diff {
                 if diff <= 2.0 {
                     score += 35;
                 } else if diff <= 6.0 {
@@ -195,7 +228,7 @@ fn pick_best_candidate(
                 }
             }
 
-            (score, rec)
+            Some((score, rec))
         })
         .filter(|(score, _)| *score > 0)
         .max_by_key(|(score, _)| *score)
@@ -330,9 +363,8 @@ pub fn parse_lrc(raw: &str) -> Vec<LyricLine> {
                 timestamps.push(ms);
                 rest = &rest[end_idx + 1..];
             } else {
-                // Non-timestamp metadata tag like [ar:...], [ti:...]
-                timestamps.clear();
-                rest = "";
+                // Without a preceding timestamp this is a metadata tag such as
+                // [ar:...]; after one it is lyric text such as "[Chorus]".
                 break;
             }
         }
@@ -402,7 +434,12 @@ fn parse_enhanced_lrc_words(content: &str, offset_ms: i64) -> (String, Vec<Lyric
             }
         }
 
-        let next_tag = content[cursor..].find('<').map(|p| cursor + p).unwrap_or(content.len());
+        // A '<' that did not parse as a tag above is literal text (e.g. "<3"),
+        // so search past it to guarantee progress.
+        let search_from = cursor + usize::from(content[cursor..].starts_with('<'));
+        let next_tag = content[search_from..]
+            .find('<')
+            .map_or(content.len(), |p| search_from + p);
         let segment = &content[cursor..next_tag];
         if !segment.is_empty() {
             clean.push_str(segment);
@@ -541,12 +578,16 @@ fn parse_timestamp_ms(tag: &str) -> Option<u64> {
         0 => 0,
         1 => frac_str.parse::<u64>().ok()? * 100,
         2 => frac_str.parse::<u64>().ok()? * 10,
-        _ => frac_str[..3].parse::<u64>().ok()?,
+        _ => frac_str.get(..3)?.parse::<u64>().ok()?,
     };
-    Some((mins * 60 + secs) * 1000 + frac_ms)
+    mins.checked_mul(60)?
+        .checked_add(secs)?
+        .checked_mul(1000)?
+        .checked_add(frac_ms)
 }
 
 pub fn clean_track_title(title: &str) -> String {
+    // ASCII lowercasing keeps byte offsets valid for the original string.
     let mut out = title.to_string();
     for suffix in [
         "(Official Video)",
@@ -563,13 +604,13 @@ pub fn clean_track_title(title: &str) -> String {
         "(HD)",
         "(4K)",
     ] {
-        if let Some(idx) = out.to_lowercase().find(&suffix.to_lowercase()) {
+        if let Some(idx) = out.to_ascii_lowercase().find(&suffix.to_ascii_lowercase()) {
             out.replace_range(idx..idx + suffix.len(), "");
         }
     }
-    if let Some(idx) = out.to_lowercase().find(" (feat.") {
+    if let Some(idx) = out.to_ascii_lowercase().find(" (feat.") {
         out.truncate(idx);
-    } else if let Some(idx) = out.to_lowercase().find(" [feat.") {
+    } else if let Some(idx) = out.to_ascii_lowercase().find(" [feat.") {
         out.truncate(idx);
     }
     out.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -648,6 +689,50 @@ lines:
         assert_eq!(lines[0].words.len(), 2);
         assert_eq!(lines[0].words[1].text, "world");
         assert_eq!(lines[0].words[1].end_ms, 2500);
+    }
+
+    #[test]
+    fn literal_angle_brackets_do_not_hang_the_parser() {
+        let lines = parse_lrc("[00:01.00]I <3 you\n[00:02.00]<00:02.00>a <b> <3\n");
+        assert_eq!(lines[0].text, "I <3 you");
+        assert!(lines[0].words.is_empty());
+        assert_eq!(lines[1].text, "a <b> <3");
+    }
+
+    #[test]
+    fn keeps_bracketed_text_after_a_timestamp() {
+        let lines = parse_lrc("[ar:Someone]\n[00:01.00][Chorus] la la\n");
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text, "[Chorus] la la");
+    }
+
+    #[test]
+    fn malformed_and_non_ascii_input_does_not_panic() {
+        assert_eq!(parse_timestamp_ms("00:01.1é5"), None);
+        assert_eq!(parse_timestamp_ms("99999999999999999999:00"), None);
+        assert_eq!(parse_timestamp_ms("18446744073709551615:00"), None);
+        // 'İ' grows when lowercased, which used to shift the byte offsets.
+        assert_eq!(clean_track_title("İİİ é (Official Video)"), "İİİ é");
+        assert_eq!(clean_track_title("Şarkı İİ (feat. É)"), "Şarkı İİ");
+    }
+
+    #[test]
+    fn rejects_lyrics_for_a_different_song() {
+        let rec = |title: &str, artist: &str, duration: f64| LrcLibRecord {
+            track_name: Some(title.into()),
+            artist_name: Some(artist.into()),
+            duration: Some(duration),
+            instrumental: None,
+            plain_lyrics: None,
+            synced_lyrics: Some("[00:01.00]x".into()),
+            has_word_sync: None,
+            lyricsfile: None,
+        };
+        let pick = |recs| pick_best_candidate(recs, "Hello", "Adele", Some(295));
+        assert!(pick(vec![rec("Goodbye", "Adele", 295.0)]).is_none());
+        assert!(pick(vec![rec("Hello", "Lionel Richie", 250.0)]).is_none());
+        let best = pick(vec![rec("Hello", "Lionel Richie", 250.0), rec("Hello", "Adele", 296.0)]);
+        assert_eq!(best.unwrap().artist_name.as_deref(), Some("Adele"));
     }
 
     #[test]

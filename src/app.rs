@@ -1,3 +1,5 @@
+mod features;
+
 use crate::audio::{
     list_output_devices, AudioCommand, AudioEngineHandle, AudioEvent, PlaybackStatus,
     SPECTRUM_BANDS,
@@ -17,20 +19,24 @@ use crate::storage::{
     load_settings, prune_audio_cache, save_cached_cover, save_cached_lyrics, save_library,
     save_settings, AppPaths,
 };
-use crate::ui::canvas::AmbientBackdrop; 
-use crate::ui::theme::{extract_cover_palette, TunerPalette};
+use crate::downloads::Downloads;
+use crate::tray::{ShellEvent, Tray};
+use crate::ui::canvas::AmbientBackdrop;
+use crate::ui::theme::TunerPalette;
 use crate::ui::views;
 use crate::ytm::{parse_ytm_cookie_input, YtmBackend};
 use iced::keyboard::{self, key, Key, Modifiers};
 use iced::widget::{canvas, container, image as iced_image, operation, scrollable, stack, Id};
 use iced::{event, stream, window, Color, Element, Length, Subscription, Task};
 use parking_lot::Mutex;
-use rand::seq::SliceRandom;
+use rand::{seq::SliceRandom, Rng};
 use souvlaki::MediaControlEvent;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use tokio::sync::mpsc;
+
+pub use features::{FeatureMsg, Features, SleepChoice, WELCOME_PAGES};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthState {
@@ -59,6 +65,7 @@ pub enum LibraryTab {
     Albums,
     Artists,
     History,
+    Downloads,
     Stats,
     Account,
 }
@@ -93,6 +100,7 @@ impl<T> Hash for RxBridge<T> {
 
 #[derive(Debug, Clone)]
 pub enum Message {
+    Feature(FeatureMsg),
     Navigate(Route),
     NavigateBack,
     NavigateForward,
@@ -120,6 +128,7 @@ pub enum Message {
     OpenUrl(String),
     SubmitYtmLogin,
     LoadCookiesFile,
+    CookiesFileLoaded(Option<(std::path::PathBuf, String)>),
     SignOutYtm,
     WindowOpened(window::Id),
     WindowClosed(window::Id),
@@ -146,20 +155,20 @@ pub enum Message {
     RefreshHome,
     HomeLoaded(Result<HomeFeedData, String>),
     OpenAlbum(String),
-    AlbumLoaded(Result<AlbumDetail, String>),
+    AlbumLoaded(u64, Result<AlbumDetail, String>),
     OpenArtist(String),
-    ArtistLoaded(Result<ArtistDetail, String>),
+    ArtistLoaded(u64, Result<ArtistDetail, String>),
     OpenPlaylist { id: String, is_local: bool },
-    PlaylistLoaded(Result<PlaylistDetail, String>),
+    PlaylistLoaded(u64, Result<PlaylistDetail, String>),
     OpenGenre { id: String, name: String },
-    GenreLoaded(Result<GenreDetail, String>),
+    GenreLoaded(u64, Result<GenreDetail, String>),
 
     // Search
     SearchInputChanged(String),
     SearchSuggestionsLoaded(String, Vec<String>),
     SelectSearchCategory(SearchCategory),
     SubmitSearch,
-    SearchCompleted(Result<SearchResultsData, String>),
+    SearchCompleted(u64, Result<SearchResultsData, String>),
 
     // Playback & Queue
     PlayListAt { tracks: Vec<Track>, index: usize },
@@ -174,7 +183,17 @@ pub enum Message {
     ClearQueue,
     StartRadio(String),
     StartArtistRadio(String),
-    RadioLoaded(Result<Vec<Track>, String>),
+    RadioLoaded {
+        /// Queue the radio was requested for; `None` when the user asked for it
+        /// explicitly.
+        queue_gen: Option<u64>,
+        result: Result<Vec<Track>, String>,
+    },
+    /// Tracks to continue with after the queue ran out.
+    AutoplayLoaded {
+        seq: u64,
+        result: Result<Vec<Track>, String>,
+    },
     StreamResolved {
         seq: u64,
         track: Track,
@@ -203,6 +222,10 @@ pub enum Message {
     SeekToMs(u64),
 
     // Cover Images
+    CoverColors {
+        url: String,
+        colors: Option<(Color, Color)>,
+    },
     CoverLoaded {
         url: String,
         bytes: Option<Vec<u8>>,
@@ -246,6 +269,7 @@ pub enum Message {
     ToggleDiscordRpc(bool),
     SettingsScrolled(f32),
     ToggleAmbientBackdrop(bool),
+    ToggleGradientFromCover(bool),
     ToggleVisualizer(bool),
     SetChartCountry(String),
     CookieInputChanged(String),
@@ -260,6 +284,7 @@ pub enum Message {
     },
     ToggleAutoUpdateCheck(bool),
     StartUpdateDownload,
+    UpdateDownloaded(std::path::PathBuf),
     UpdateProgress {
         progress: f32,
         status: String,
@@ -285,11 +310,26 @@ pub enum ToggleKey {
     EqEnabled = 8,
     PopupPlayer = 9,
     DiscordRpc = 10,
+    GradientFromCover = 11,
+    CloseToBackground = 12,
+    StartWithSystem = 13,
+    NotifyTrackChange = 14,
+    SyncLikes = 15,
 }
 
-pub const TOGGLE_COUNT: usize = 11;
+pub const TOGGLE_COUNT: usize = 16;
+
+/// What the queue was started from, so recommendations match all of it.
+#[derive(Default)]
+struct QueueOrigin {
+    playlist_id: Option<String>,
+    /// Tracks the user chose, without the recommended ones added later.
+    seeds: Vec<String>,
+}
 
 pub struct TunerApp {
+    pub features: Features,
+    pub downloads: Downloads,
     pub paths: AppPaths,
     pub settings: AppSettings,
     pub library: LibraryData,
@@ -338,6 +378,11 @@ pub struct TunerApp {
     pub smooth_position_ms: f64,
     pub smooth_spectrum: [f32; SPECTRUM_BANDS],
     pub smooth_energy: f32,
+    queue_origin: QueueOrigin,
+    /// Colours of the current cover, and the gradient tints easing towards them.
+    cover_colors: Option<(Color, Color)>,
+    glow: (Color, Color),
+    downloaded_update: Option<std::path::PathBuf>,
 
     // Browse / Page Data
     pub home_loading: bool,
@@ -346,10 +391,16 @@ pub struct TunerApp {
     pub search_category: SearchCategory,
     pub search_suggestions: Vec<String>,
     pub search_loading: bool,
+    search_seq: u64,
     pub search_results: Option<SearchResultsData>,
     pub search_input_id: Id,
 
     pub detail_loading: bool,
+    detail_seq: u64,
+    /// Route whose data is being fetched / is held in the `current_*` fields.
+    loading_detail: Option<Route>,
+    loaded_detail: Option<Route>,
+    pub cache_usage_mb: (f64, f64, f64),
     pub current_album: Option<AlbumDetail>,
     pub current_artist: Option<ArtistDetail>,
     pub current_playlist: Option<PlaylistDetail>,
@@ -373,7 +424,14 @@ pub struct TunerApp {
     pub seeking_preview: Option<f32>,
     pub muted: bool,
     play_seq: u64,
+    /// The stream URL for `current_track` is still being resolved, so the audio
+    /// engine is not aware of that track yet.
+    resolving: bool,
+    /// Bumped whenever the whole queue is replaced.
+    queue_gen: u64,
     listen_accum_ms: u64,
+    settings_dirty: bool,
+    library_dirty_since: Option<std::time::Instant>,
 
     // Lyrics State
     pub lyrics_loading: bool,
@@ -383,11 +441,9 @@ pub struct TunerApp {
     pub settings_scroll_y: f32,
     last_scrolled_lyric: Option<usize>,
 
-    // Covers & Dynamic Palette
+    // Covers
     pub covers: HashMap<String, iced_image::Handle>,
-    pub cover_palettes: HashMap<String, (Color, Color)>,
     cover_pending: HashSet<String>,
-    pub dynamic_palette: Option<(Color, Color)>,
 
     // Modals & Inputs & Toasts
     pub add_to_playlist_modal: Option<Track>,
@@ -406,6 +462,7 @@ pub struct TunerApp {
 
 impl Drop for TunerApp {
     fn drop(&mut self) {
+        self.flush_pending_saves(true);
         self.discord_rpc.update(DiscordPresenceUpdate {
             enabled: false,
             client_id: self.settings.discord_client_id.clone(),
@@ -429,7 +486,10 @@ impl TunerApp {
             .expect("failed to initialize tokio runtime");
 
         let paths = AppPaths::detect();
-        let settings = load_settings(&paths);
+        let first_start = !paths.settings_file().exists();
+        let mut settings = load_settings(&paths);
+        settings.show_welcome |= first_start;
+        let downloads = Downloads::load(&paths);
         let library = load_library(&paths);
         prune_audio_cache(&paths, settings.max_audio_cache_mb);
 
@@ -445,9 +505,19 @@ impl TunerApp {
             audio.send(AudioCommand::SetOutputDevice(Some(dev)));
         }
 
-        let (main_id, open_main_task) = window::open(crate::main_window_settings());
+        let hidden = features::starts_hidden();
+        let (main_window_id, open_main_task) = if hidden && cfg!(target_os = "linux") {
+            (None, Task::none())
+        } else {
+            let (id, task) = window::open(window::Settings {
+                visible: !hidden,
+                ..crate::main_window_settings()
+            });
+            (Some(id), task)
+        };
 
-        let (media_controls, media_rx) = SystemMediaControls::new();
+        let (mut media_controls, media_rx) = SystemMediaControls::new();
+        media_controls.set_volume(settings.volume);
         let discord_rpc = DiscordRpcHandle::spawn();
         let cookie_draft = settings.ytm_cookie.clone();
         let has_saved_auth = !cookie_draft.trim().is_empty() || settings.ytm_oauth.is_some();
@@ -458,22 +528,10 @@ impl TunerApp {
         let logo_rail_handle = iced_image::Handle::from_bytes(logo_bytes);
         let logo_banner_handle = iced_image::Handle::from_bytes(logo_bytes);
 
-        let initial_toggle_anims = [
-            if settings.normalize_loudness { 1.0 } else { 0.0 },
-            if settings.autoplay_radio { 1.0 } else { 0.0 },
-            if settings.lrclib_enabled { 1.0 } else { 0.0 },
-            if settings.ytm_lyrics_fallback { 1.0 } else { 0.0 },
-            if settings.lyrics_auto_scroll { 1.0 } else { 0.0 },
-            if settings.ambient_backdrop { 1.0 } else { 0.0 },
-            if settings.visualizer_enabled { 1.0 } else { 0.0 },
-            if settings.auto_check_updates { 1.0 } else { 0.0 },
-            if settings.eq_enabled { 1.0 } else { 0.0 },
-            0.0,
-            if settings.discord_rpc_enabled { 1.0 } else { 0.0 },
-        ];
-
         let mut app = Self {
-            paths: paths.clone(),
+            features: Features::default(),
+            downloads,
+            paths,
             settings: settings.clone(),
             library,
             backend: None,
@@ -491,7 +549,7 @@ impl TunerApp {
             discord_rpc,
             output_devices,
             available_fonts,
-            main_window_id: Some(main_id),
+            main_window_id,
             popup_window_id: None,
             auth_state: if has_saved_auth {
                 AuthState::Checking
@@ -515,7 +573,7 @@ impl TunerApp {
             cinema_mode: false,
             displayed_cinema: false,
             cinema_anim: 0.0,
-            toggle_anims: initial_toggle_anims,
+            toggle_anims: [0.0; TOGGLE_COUNT],
             anim_time_secs: 0.0,
             last_frame_at: None,
             logo_rail_handle,
@@ -523,15 +581,24 @@ impl TunerApp {
             smooth_position_ms: 0.0,
             smooth_spectrum: [0.0; SPECTRUM_BANDS],
             smooth_energy: 0.0,
+            queue_origin: QueueOrigin::default(),
+            cover_colors: None,
+            glow: (Color::BLACK, Color::BLACK),
+            downloaded_update: None,
             home_loading: has_saved_auth,
             home_data: HomeFeedData::default(),
             search_query: String::new(),
             search_category: SearchCategory::All,
             search_suggestions: Vec::new(),
             search_loading: false,
+            search_seq: 0,
             search_results: None,
             search_input_id: Id::new("tuner_search_input"),
             detail_loading: false,
+            detail_seq: 0,
+            loading_detail: None,
+            loaded_detail: None,
+            cache_usage_mb: (0.0, 0.0, 0.0),
             current_album: None,
             current_artist: None,
             current_playlist: None,
@@ -553,7 +620,11 @@ impl TunerApp {
             seeking_preview: None,
             muted: false,
             play_seq: 0,
+            resolving: false,
+            queue_gen: 0,
             listen_accum_ms: 0,
+            settings_dirty: false,
+            library_dirty_since: None,
             lyrics_loading: false,
             lyrics: None,
             lyrics_scroll_id: Id::new("tuner_lyrics_scroll"),
@@ -561,9 +632,7 @@ impl TunerApp {
             settings_scroll_y: 0.0,
             last_scrolled_lyric: None,
             covers: HashMap::new(),
-            cover_palettes: HashMap::new(),
             cover_pending: HashSet::new(),
-            dynamic_palette: None,
             add_to_playlist_modal: None,
             new_playlist_name: String::new(),
             cookie_draft,
@@ -577,6 +646,10 @@ impl TunerApp {
             update_status_text: String::new(),
             update_error: None,
         };
+
+        let features_task = app.boot_features();
+        app.toggle_anims = app.toggle_targets();
+        app.glow = app.glow_target();
 
         let mut boot_cover_urls = Vec::new();
         for entry in app.library.history.iter().take(24) {
@@ -601,17 +674,7 @@ impl TunerApp {
         }
         let cover_task = app.preload_covers(boot_cover_urls);
 
-        let ytm_cache_dir = paths.ytm_cache_dir.clone();
-        let cookie = settings.ytm_cookie.clone();
-        let oauth = settings.ytm_oauth.clone();
-        let init_task = Task::perform(
-            async move {
-                YtmBackend::new(ytm_cache_dir, cookie, oauth)
-                    .await
-                    .map_err(|e| e.to_string())
-            },
-            Message::BackendReady,
-        );
+        let init_task = app.init_backend_task();
 
         let should_startup_check = settings.auto_check_updates
             && settings
@@ -624,7 +687,7 @@ impl TunerApp {
         };
 
         let open_task = open_main_task.map(Message::WindowOpened);
-        (app, Task::batch([open_task, init_task, cover_task, update_task]))
+        (app, Task::batch([open_task, init_task, cover_task, update_task, features_task]))
     }
 
     pub fn title(&self, window_id: window::Id) -> String {
@@ -645,6 +708,92 @@ impl TunerApp {
         TunerPalette::from_mode(self.settings.accent_mode, None)
             .with_font(crate::ui::theme::resolve_ui_font(&self.settings.ui_font))
             .with_ui_mode(self.settings.ui_mode, self.smooth_energy)
+            .with_glow(self.glow)
+    }
+
+    fn glow_target(&self) -> (Color, Color) {
+        self.cover_colors
+            .filter(|_| self.settings.gradient_from_cover && self.current_track.is_some())
+            .unwrap_or_else(|| {
+                let p = TunerPalette::from_mode(self.settings.accent_mode, None);
+                (p.accent, p.accent_secondary)
+            })
+    }
+
+    /// Reads the colours of the current cover, once it has been downloaded.
+    fn refresh_cover_colors(&mut self) -> Task<Message> {
+        if !self.settings.gradient_from_cover {
+            return Task::none();
+        }
+        let Some(url) = self.current_track.as_ref().and_then(|t| t.thumbnail_url.clone()) else {
+            self.cover_colors = None;
+            return Task::none();
+        };
+        let paths = self.paths.clone();
+        Task::perform(
+            async move {
+                let cover_url = url.clone();
+                let colors = tokio::task::spawn_blocking(move || {
+                    crate::ui::theme::cover_colors(&load_cached_cover(&paths, &cover_url)?)
+                });
+                (url, colors.await.ok().flatten())
+            },
+            |(url, colors)| Message::CoverColors { url, colors },
+        )
+    }
+
+    /// The playlist or album being viewed, if `tracks` were started from it.
+    fn viewed_playlist_id(&self, tracks: &[Track]) -> Option<String> {
+        let (id, listed) = match &self.route {
+            Route::Album(_) => {
+                let album = self.current_album.as_ref()?;
+                (album.playlist_id.clone()?, &album.tracks)
+            }
+            Route::Playlist { is_local: false, .. } => {
+                let pl = self.current_playlist.as_ref()?;
+                (pl.id.clone(), &pl.tracks)
+            }
+            _ => return None,
+        };
+        let listed: HashSet<&str> = listed.iter().map(|t| t.id.as_str()).collect();
+        tracks.iter().all(|t| listed.contains(t.id.as_str())).then_some(id)
+    }
+
+    /// Starts a list the user picked. Jumping around in the current queue keeps what
+    /// it was started from.
+    fn play_list(&mut self, tracks: Vec<Track>, index: usize) -> Task<Message> {
+        let same_queue = tracks.len() == self.queue.len()
+            && tracks.iter().zip(&self.queue).all(|(a, b)| a.id == b.id);
+        if same_queue {
+            let origin = std::mem::take(&mut self.queue_origin);
+            let task = self.replace_queue(tracks, index);
+            self.queue_origin = origin;
+            return task;
+        }
+        let playlist_id = self.viewed_playlist_id(&tracks);
+        let task = self.replace_queue(tracks, index);
+        self.queue_origin.playlist_id = playlist_id;
+        task
+    }
+
+    /// Fetches YouTube Music recommendations that fit the whole queue.
+    fn recommend<M: Send + 'static>(
+        &self,
+        backend: YtmBackend,
+        to_message: impl FnOnce(Result<Vec<Track>, String>) -> M + Send + 'static,
+    ) -> Task<M> {
+        let playlist_id = self.queue_origin.playlist_id.clone();
+        let seeds = self.queue_origin.seeds.clone();
+        let exclude: HashSet<String> = self.queue.iter().map(|t| t.id.clone()).collect();
+        Task::perform(
+            async move {
+                backend
+                    .get_recommendations(playlist_id.as_deref(), &seeds, &exclude)
+                    .await
+                    .map_err(|e| e.to_string())
+            },
+            to_message,
+        )
     }
 
     pub fn theme(&self, _window_id: window::Id) -> iced::Theme {
@@ -689,6 +838,11 @@ impl TunerApp {
             if self.settings.eq_enabled { 1.0 } else { 0.0 },
             if self.popup_window_id.is_some() { 1.0 } else { 0.0 },
             if self.settings.discord_rpc_enabled { 1.0 } else { 0.0 },
+            if self.settings.gradient_from_cover { 1.0 } else { 0.0 },
+            if self.settings.close_to_background { 1.0 } else { 0.0 },
+            if self.settings.start_with_system { 1.0 } else { 0.0 },
+            if self.settings.notify_track_change { 1.0 } else { 0.0 },
+            if self.settings.sync_likes { 1.0 } else { 0.0 },
         ]
     }
 
@@ -732,7 +886,8 @@ impl TunerApp {
         let ui_transitioning = (panel_target - self.right_panel_anim).abs() > 0.002
             || (cinema_target - self.cinema_anim).abs() > 0.002
             || self.view_transition < 0.998
-            || toggles_animating;
+            || toggles_animating
+            || color_distance(self.glow, self.glow_target()) > 0.02;
         let reactive_active = (self.settings.ui_mode == UiMode::Gradient
             || (self.displayed_cinema && self.settings.visualizer_enabled)
             || self.displayed_right_panel == Some(RightPanel::Equalizer))
@@ -784,7 +939,7 @@ impl TunerApp {
         let close_sub = window::close_events().map(Message::WindowClosed);
         let tick_sub = iced::time::every(std::time::Duration::from_secs(1)).map(|_| Message::Tick);
 
-        let mut subs = vec![audio_sub, media_sub, events_sub, window_sub, close_sub, tick_sub];
+        let mut subs = vec![self.feature_subscriptions(), audio_sub, media_sub, events_sub, window_sub, close_sub, tick_sub];
         if self.needs_high_fps() {
             subs.push(window::frames().map(Message::AnimFrame));
         } else if self.status == PlaybackStatus::Playing || self.status == PlaybackStatus::Loading {
@@ -798,13 +953,15 @@ impl TunerApp {
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
+            Message::Feature(msg) => self.update_feature(msg),
             Message::Tick => {
                 if let Some(toast) = &self.toast {
                     if std::time::Instant::now() >= toast.expires_at {
                         self.toast = None;
                     }
                 }
-                Task::none()
+                self.flush_pending_saves(false);
+                self.tick_features()
             }
             Message::AnimFrame(now) => {
                 let dt = self
@@ -901,14 +1058,17 @@ impl TunerApp {
                     0.0
                 };
                 self.smooth_energy += (raw_energy - self.smooth_energy) * (dt * 10.0).min(1.0);
+                let target = self.glow_target();
+                let k = (dt * 3.5).min(1.0);
+                self.glow = (
+                    mix_colors(self.glow.0, target.0, k),
+                    mix_colors(self.glow.1, target.1, k),
+                );
                 Task::none()
             }
             Message::WindowOpened(id) => {
                 if Some(id) == self.popup_window_id {
                     return window::set_level(id, window::Level::AlwaysOnTop);
-                }
-                if self.main_window_id.is_none() {
-                    self.main_window_id = Some(id);
                 }
                 #[cfg(target_os = "windows")]
                 {
@@ -930,6 +1090,7 @@ impl TunerApp {
             Message::WindowClosed(id) => {
                 if Some(id) == self.main_window_id {
                     self.main_window_id = None;
+                    self.flush_pending_saves(true);
                     if let Some(pid) = self.popup_window_id.take() {
                         return Task::batch([window::close(pid), iced::exit()]);
                     }
@@ -994,12 +1155,7 @@ impl TunerApp {
                     window::latest().and_then(window::toggle_maximize)
                 }
             }
-            Message::CloseWindow => {
-                if let Some(pid) = self.popup_window_id.take() {
-                    let _ = window::close::<Message>(pid);
-                }
-                iced::exit()
-            }
+            Message::CloseWindow => self.close_main_window(),
             Message::WindowHandleCaptured(hwnd) => {
                 #[cfg(target_os = "windows")]
                 {
@@ -1020,19 +1176,13 @@ impl TunerApp {
                 Ok(backend) => {
                     self.backend = Some(backend.clone());
                     self.backend_error = None;
-                    if self.settings.ytm_cookie.trim().is_empty() && self.settings.ytm_oauth.is_none()
-                    {
+                    if self.has_credentials() {
+                        self.authenticate_task()
+                    } else {
                         self.auth_state = AuthState::LoggedOut { error: None };
                         self.auth_submitting = false;
                         self.home_loading = false;
                         Task::none()
-                    } else {
-                        self.auth_state = AuthState::Checking;
-                        self.auth_submitting = true;
-                        Task::perform(
-                            async move { backend.verify_authenticated().await.map_err(|e| e.to_string()) },
-                            Message::AuthCompleted,
-                        )
                     }
                 }
                 Err(err) => {
@@ -1050,8 +1200,13 @@ impl TunerApp {
                 self.auth_submitting = false;
                 self.web_login_running = false;
                 self.ytm_account_loading = false;
+                if !self.has_credentials() {
+                    // Signed out while verification was still running.
+                    return Task::none();
+                }
                 match res {
                     Ok(lib) => {
+                        self.features.offline = false;
                         let cover_urls = collect_account_cover_urls(&lib);
                         self.ytm_account_lib = Some(lib);
                         self.device_oauth_code = None;
@@ -1060,8 +1215,14 @@ impl TunerApp {
                         self.show_toast("Connected to YouTube Music", ToastKind::Info);
                         let home_task = self.fetch_home_task();
                         let covers_task = self.preload_covers(cover_urls);
-                        Task::batch([home_task, covers_task])
+                        // A restored track's lyrics could not be looked up before.
+                        let restored = self.current_track.clone().filter(|_| self.lyrics.is_none());
+                        let lyrics_task = restored
+                            .map_or_else(Task::none, |track| self.fetch_lyrics_task(&track));
+                        Task::batch([home_task, covers_task, lyrics_task])
                     }
+                    // Keeps listening to downloads.
+                    Err(_) if self.features.offline => Task::none(),
                     Err(err) => {
                         self.auth_state = AuthState::LoggedOut {
                             error: Some(err.clone()),
@@ -1103,50 +1264,35 @@ impl TunerApp {
                         let parsed = match parse_ytm_cookie_input(&raw_cookie) {
                             Ok(c) => c,
                             Err(e) => {
-                                self.auth_state = AuthState::LoggedOut {
-                                    error: Some(e.to_string()),
-                                };
+                                self.report_auth_error(e.to_string());
                                 return Task::none();
                             }
                         };
                         self.settings.ytm_cookie = parsed.clone();
                         self.settings.ytm_oauth = None;
-                        self.cookie_draft = parsed.clone();
+                        self.cookie_draft = parsed;
                         self.device_oauth_code = None;
-                        let _ = save_settings(&self.paths, &self.settings);
-
-                        let Some(backend) = self.backend.clone() else {
-                            self.auth_state = AuthState::Checking;
-                            self.auth_submitting = true;
-                            return Task::none();
-                        };
-                        self.auth_submitting = true;
-                        self.auth_state = AuthState::Checking;
-                        Task::perform(
-                            async move {
-                                backend.set_cookie(parsed).await.map_err(|e| e.to_string())?;
-                                backend.verify_authenticated().await.map_err(|e| e.to_string())
-                            },
-                            Message::AuthCompleted,
-                        )
+                        self.save_settings_now();
+                        self.authenticate_task()
                     }
                     Ok(None) => Task::none(),
                     Err(err) => {
-                        if self.auth_state != AuthState::Authenticated {
-                            self.auth_state = AuthState::LoggedOut { error: Some(err) };
-                        } else {
-                            self.show_toast(err, ToastKind::Error);
-                        }
+                        self.report_auth_error(err);
                         Task::none()
                     }
                 }
             }
             Message::StartDeviceOAuth => {
                 let Some(backend) = self.backend.clone() else {
-                    self.auth_state = AuthState::LoggedOut {
-                        error: Some("Backend is still initializing; try again in a second.".to_string()),
+                    self.report_auth_error(
+                        "Still connecting to YouTube Music; try again in a second.".to_string(),
+                    );
+                    // Startup may have failed (e.g. offline), so try again.
+                    return if self.backend_error.take().is_some() {
+                        self.init_backend_task()
+                    } else {
+                        Task::none()
                     };
-                    return Task::none();
                 };
                 self.oauth_seq = self.oauth_seq.wrapping_add(1);
                 let seq = self.oauth_seq;
@@ -1195,26 +1341,11 @@ impl TunerApp {
                 self.device_oauth_code = None;
                 match result {
                     Ok(tokens) => {
-                        self.settings.ytm_oauth = Some(tokens.clone());
+                        self.settings.ytm_oauth = Some(tokens);
                         self.settings.ytm_cookie.clear();
                         self.cookie_draft.clear();
-                        let _ = save_settings(&self.paths, &self.settings);
-
-                        let Some(backend) = self.backend.clone() else {
-                            return Task::none();
-                        };
-                        self.auth_submitting = true;
-                        self.auth_state = AuthState::Checking;
-                        Task::perform(
-                            async move {
-                                backend
-                                    .set_oauth_tokens(Some(tokens))
-                                    .await
-                                    .map_err(|e| e.to_string())?;
-                                backend.verify_authenticated().await.map_err(|e| e.to_string())
-                            },
-                            Message::AuthCompleted,
-                        )
+                        self.save_settings_now();
+                        self.authenticate_task()
                     }
                     Err(err) => {
                         self.auth_state = AuthState::LoggedOut {
@@ -1244,9 +1375,7 @@ impl TunerApp {
                     match std::fs::read_to_string(&raw_input) {
                         Ok(content) => content,
                         Err(e) => {
-                            self.auth_state = AuthState::LoggedOut {
-                                error: Some(format!("Failed to read cookie file: {e}")),
-                            };
+                            self.report_auth_error(format!("Failed to read cookie file: {e}"));
                             return Task::none();
                         }
                     }
@@ -1257,9 +1386,7 @@ impl TunerApp {
                 let parsed = match parse_ytm_cookie_input(&resolved_raw) {
                     Ok(c) => c,
                     Err(e) => {
-                        self.auth_state = AuthState::LoggedOut {
-                            error: Some(e.to_string()),
-                        };
+                        self.report_auth_error(e.to_string());
                         return Task::none();
                     }
                 };
@@ -1268,94 +1395,37 @@ impl TunerApp {
                 self.device_oauth_code = None;
                 self.settings.ytm_cookie = parsed.clone();
                 self.settings.ytm_oauth = None;
-                self.cookie_draft = parsed.clone();
-                let _ = save_settings(&self.paths, &self.settings);
-
-                let Some(backend) = self.backend.clone() else {
-                    self.auth_state = AuthState::LoggedOut {
-                        error: Some("Backend is still initializing; try again in a second.".to_string()),
-                    };
-                    return Task::none();
-                };
-
-                self.auth_submitting = true;
-                self.auth_state = AuthState::Checking;
-                Task::perform(
-                    async move {
-                        backend.set_cookie(parsed).await.map_err(|e| e.to_string())?;
-                        backend.verify_authenticated().await.map_err(|e| e.to_string())
-                    },
-                    Message::AuthCompleted,
-                )
+                self.cookie_draft = parsed;
+                self.save_settings_now();
+                self.authenticate_task()
             }
             Message::LoadCookiesFile => {
-                let candidates = [
-                    self.paths.data_dir.join("cookies.txt"),
-                    std::path::PathBuf::from("cookies.txt"),
-                    dirs::home_dir()
-                        .unwrap_or_else(|| std::path::PathBuf::from("."))
-                        .join("Downloads")
-                        .join("cookies.txt"),
-                    dirs::home_dir()
-                        .unwrap_or_else(|| std::path::PathBuf::from("."))
-                        .join("Downloads")
-                        .join("music.youtube.com_cookies.txt"),
-                ];
-
-                let mut loaded_text: Option<(std::path::PathBuf, String)> = None;
-                for path in &candidates {
-                    if path.is_file() {
-                        if let Ok(content) = std::fs::read_to_string(path) {
-                            loaded_text = Some((path.clone(), content));
-                            break;
-                        }
-                    }
-                }
-
-                #[cfg(target_os = "linux")]
-                if loaded_text.is_none() {
-                    if let Ok(out) = std::process::Command::new("zenity")
-                        .args(["--file-selection", "--title=Select YouTube Music cookies.txt"])
-                        .output()
-                    {
-                        if out.status.success() {
-                            let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                            if !p.is_empty() {
-                                let pb = std::path::PathBuf::from(p);
-                                if let Ok(content) = std::fs::read_to_string(&pb) {
-                                    loaded_text = Some((pb, content));
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if let Some((path, content)) = loaded_text {
-                    self.cookie_draft = content;
-                    self.show_toast(format!("Loaded {}", path.display()), ToastKind::Info);
-                    return self.update(Message::SubmitYtmLogin);
-                }
-
-                self.auth_state = AuthState::LoggedOut {
-                    error: Some(format!(
-                        "No cookies.txt found in {}, Downloads, or working folder. Paste Cookie text or file path directly.",
-                        self.paths.data_dir.display()
-                    )),
-                };
+                let data_dir = self.paths.data_dir.clone();
+                Task::perform(
+                    async move {
+                        // May open a file dialog, so keep it off the UI thread.
+                        tokio::task::spawn_blocking(move || find_cookies_file(&data_dir))
+                            .await
+                            .ok()
+                            .flatten()
+                    },
+                    Message::CookiesFileLoaded,
+                )
+            }
+            Message::CookiesFileLoaded(Some((path, content))) => {
+                self.cookie_draft = content;
+                self.show_toast(format!("Loaded {}", path.display()), ToastKind::Info);
+                self.update(Message::SubmitYtmLogin)
+            }
+            Message::CookiesFileLoaded(None) => {
+                self.report_auth_error(format!(
+                    "No cookies.txt found in {}, Downloads, or working folder. Paste Cookie text or file path directly.",
+                    self.paths.data_dir.display()
+                ));
                 Task::none()
             }
             Message::SignOutYtm => {
-                self.audio.send(AudioCommand::Stop);
-                self.status = PlaybackStatus::Stopped;
-                self.current_track = None;
-                self.current_codec_label = None;
-                self.position_ms = 0;
-                self.smooth_position_ms = 0.0;
-                self.duration_ms = 0;
-                self.queue.clear();
-                self.queue_index = None;
-                self.lyrics = None;
-                self.dynamic_palette = None;
+                self.clear_playback();
                 self.ytm_account_lib = None;
                 self.home_data = HomeFeedData::default();
                 self.search_results = None;
@@ -1363,7 +1433,7 @@ impl TunerApp {
                 self.settings.ytm_oauth = None;
                 self.cookie_draft.clear();
                 self.paths.clear_webview_profile();
-                let _ = save_settings(&self.paths, &self.settings);
+                self.save_settings_now();
                 self.oauth_seq = self.oauth_seq.wrapping_add(1);
                 self.device_oauth_code = None;
                 self.web_login_running = false;
@@ -1371,6 +1441,8 @@ impl TunerApp {
                 self.auth_submitting = false;
                 self.auth_state = AuthState::LoggedOut { error: None };
                 self.route = Route::Home;
+                self.history_stack.clear();
+                self.forward_stack.clear();
                 self.cinema_mode = false;
                 self.right_panel = None;
                 self.displayed_right_panel = None;
@@ -1379,8 +1451,7 @@ impl TunerApp {
                 if let Some(backend) = self.backend.clone() {
                     return Task::perform(
                         async move {
-                            let _ = backend.set_cookie(String::new()).await;
-                            let _ = backend.set_oauth_tokens(None).await;
+                            let _ = backend.set_credentials(String::new(), None).await;
                         },
                         |()| Message::Noop,
                     );
@@ -1389,21 +1460,10 @@ impl TunerApp {
             }
 
             Message::Navigate(next) => {
-                if self.route != next {
-                    self.history_stack.push(self.route.clone());
-                    self.forward_stack.clear();
-                    self.route = next.clone();
-                    self.view_transition = 0.0;
-                    self.cinema_mode = false;
-                    self.collection_filter.clear();
-                    if next == Route::Search {
-                        return operation::focus(self.search_input_id.clone());
-                    }
-                } else if next == Route::Search {
-                    self.cinema_mode = false;
+                let focus_search = next == Route::Search;
+                self.go_to(next);
+                if focus_search {
                     return operation::focus(self.search_input_id.clone());
-                } else {
-                    self.cinema_mode = false;
                 }
                 Task::none()
             }
@@ -1412,23 +1472,20 @@ impl TunerApp {
                     self.cinema_mode = false;
                     return Task::none();
                 }
-                if let Some(prev) = self.history_stack.pop() {
-                    self.forward_stack.push(self.route.clone());
-                    self.route = prev;
-                    self.view_transition = 0.0;
-                    self.collection_filter.clear();
-                }
-                Task::none()
+                let Some(prev) = self.history_stack.pop() else {
+                    return Task::none();
+                };
+                self.forward_stack.push(self.route.clone());
+                self.enter_route(prev);
+                self.load_detail_if_stale()
             }
             Message::NavigateForward => {
-                if let Some(next) = self.forward_stack.pop() {
-                    self.history_stack.push(self.route.clone());
-                    self.route = next;
-                    self.view_transition = 0.0;
-                    self.cinema_mode = false;
-                    self.collection_filter.clear();
-                }
-                Task::none()
+                let Some(next) = self.forward_stack.pop() else {
+                    return Task::none();
+                };
+                self.history_stack.push(self.route.clone());
+                self.enter_route(next);
+                self.load_detail_if_stale()
             }
             Message::CollectionFilterChanged(q) => {
                 self.collection_filter = q;
@@ -1441,7 +1498,7 @@ impl TunerApp {
                 self.library_tab = tab;
                 if tab == LibraryTab::Account
                     && self.ytm_account_lib.is_none()
-                    && !self.settings.ytm_cookie.trim().is_empty()
+                    && self.has_credentials()
                 {
                     return self.sync_account_library_task();
                 }
@@ -1486,27 +1543,13 @@ impl TunerApp {
             }
 
             Message::OpenAlbum(id) => {
-                if self.route != Route::Album(id.clone()) {
-                    self.history_stack.push(self.route.clone());
-                    self.forward_stack.clear();
-                }
-                self.collection_filter.clear();
-                self.route = Route::Album(id.clone());
-                self.view_transition = 0.0;
-                self.cinema_mode = false;
-                self.detail_loading = true;
-                self.current_album = None;
-                let Some(backend) = self.backend.clone() else {
-                    self.detail_loading = false;
-                    return Task::none();
-                };
-                Task::perform(
-                    async move { backend.get_album(&id).await.map_err(|e| e.to_string()) },
-                    Message::AlbumLoaded,
-                )
+                self.go_to(Route::Album(id));
+                self.load_detail()
             }
-            Message::AlbumLoaded(res) => {
-                self.detail_loading = false;
+            Message::AlbumLoaded(seq, res) => {
+                if !self.finish_detail(seq, res.is_ok()) {
+                    return Task::none();
+                }
                 match res {
                     Ok(album) => {
                         let mut urls = Vec::new();
@@ -1529,27 +1572,13 @@ impl TunerApp {
             }
 
             Message::OpenArtist(id) => {
-                if self.route != Route::Artist(id.clone()) {
-                    self.history_stack.push(self.route.clone());
-                    self.forward_stack.clear();
-                }
-                self.collection_filter.clear();
-                self.route = Route::Artist(id.clone());
-                self.view_transition = 0.0;
-                self.cinema_mode = false;
-                self.detail_loading = true;
-                self.current_artist = None;
-                let Some(backend) = self.backend.clone() else {
-                    self.detail_loading = false;
-                    return Task::none();
-                };
-                Task::perform(
-                    async move { backend.get_artist(&id).await.map_err(|e| e.to_string()) },
-                    Message::ArtistLoaded,
-                )
+                self.go_to(Route::Artist(id));
+                self.load_detail()
             }
-            Message::ArtistLoaded(res) => {
-                self.detail_loading = false;
+            Message::ArtistLoaded(seq, res) => {
+                if !self.finish_detail(seq, res.is_ok()) {
+                    return Task::none();
+                }
                 match res {
                     Ok(artist) => {
                         let mut urls = Vec::new();
@@ -1582,57 +1611,13 @@ impl TunerApp {
             }
 
             Message::OpenPlaylist { id, is_local } => {
-                let target = Route::Playlist {
-                    id: id.clone(),
-                    is_local,
-                };
-                if self.route != target {
-                    self.history_stack.push(self.route.clone());
-                    self.forward_stack.clear();
-                }
-                self.collection_filter.clear();
-                self.route = target;
-                self.view_transition = 0.0;
-                self.cinema_mode = false;
-
-                if is_local {
-                    self.detail_loading = false;
-                    if let Some(pl) = self.library.playlists.iter().find(|p| p.id == id) {
-                        let urls: Vec<String> = pl
-                            .tracks
-                            .iter()
-                            .filter_map(|t| t.thumbnail_url.clone())
-                            .take(20)
-                            .collect();
-                        self.current_playlist = Some(PlaylistDetail {
-                            id: pl.id.clone(),
-                            title: pl.name.clone(),
-                            author: Some("Local Playlist".to_string()),
-                            description: (!pl.description.is_empty()).then(|| pl.description.clone()),
-                            thumbnail_url: pl.tracks.first().and_then(|t| t.thumbnail_url.clone()),
-                            track_count: Some(pl.tracks.len() as u64),
-                            tracks: pl.tracks.clone(),
-                            is_local: true,
-                        });
-                        return self.preload_covers(urls);
-                    }
-                    self.current_playlist = None;
-                    return Task::none();
-                }
-
-                self.detail_loading = true;
-                self.current_playlist = None;
-                let Some(backend) = self.backend.clone() else {
-                    self.detail_loading = false;
-                    return Task::none();
-                };
-                Task::perform(
-                    async move { backend.get_playlist(&id).await.map_err(|e| e.to_string()) },
-                    Message::PlaylistLoaded,
-                )
+                self.go_to(Route::Playlist { id, is_local });
+                self.load_detail()
             }
-            Message::PlaylistLoaded(res) => {
-                self.detail_loading = false;
+            Message::PlaylistLoaded(seq, res) => {
+                if !self.finish_detail(seq, res.is_ok()) {
+                    return Task::none();
+                }
                 match res {
                     Ok(pl) => {
                         let mut urls = Vec::new();
@@ -1655,31 +1640,13 @@ impl TunerApp {
             }
 
             Message::OpenGenre { id, name } => {
-                let target = Route::Genre {
-                    id: id.clone(),
-                    name,
-                };
-                if self.route != target {
-                    self.history_stack.push(self.route.clone());
-                    self.forward_stack.clear();
-                }
-                self.collection_filter.clear();
-                self.route = target;
-                self.view_transition = 0.0;
-                self.cinema_mode = false;
-                self.detail_loading = true;
-                self.current_genre = None;
-                let Some(backend) = self.backend.clone() else {
-                    self.detail_loading = false;
-                    return Task::none();
-                };
-                Task::perform(
-                    async move { backend.get_genre(&id).await.map_err(|e| e.to_string()) },
-                    Message::GenreLoaded,
-                )
+                self.go_to(Route::Genre { id, name });
+                self.load_detail()
             }
-            Message::GenreLoaded(res) => {
-                self.detail_loading = false;
+            Message::GenreLoaded(seq, res) => {
+                if !self.finish_detail(seq, res.is_ok()) {
+                    return Task::none();
+                }
                 match res {
                     Ok(genre) => {
                         let urls: Vec<String> = genre
@@ -1716,7 +1683,9 @@ impl TunerApp {
                 )
             }
             Message::SearchSuggestionsLoaded(q, sug) => {
-                if self.search_query == q {
+                let already_searched = self.search_loading
+                    || self.search_results.as_ref().is_some_and(|r| r.query == q.trim());
+                if self.search_query == q && !already_searched {
                     self.search_suggestions = sug.into_iter().take(6).collect();
                 }
                 Task::none()
@@ -1730,11 +1699,13 @@ impl TunerApp {
             }
             Message::SubmitSearch => {
                 self.search_suggestions.clear();
-                self.route = Route::Search;
-                self.cinema_mode = false;
+                self.go_to(Route::Search);
                 self.execute_search_task()
             }
-            Message::SearchCompleted(res) => {
+            Message::SearchCompleted(seq, res) => {
+                if seq != self.search_seq {
+                    return Task::none();
+                }
                 self.search_loading = false;
                 match res {
                     Ok(data) => {
@@ -1774,17 +1745,12 @@ impl TunerApp {
                     return Task::none();
                 }
                 let clamped = index.min(tracks.len() - 1);
-                self.queue = tracks;
-                self.queue_index = Some(clamped);
-                self.rebuild_shuffle(Some(clamped));
-                self.start_current_queue_track()
+                self.play_list(tracks, clamped)
             }
             Message::PlayTrackWithRadio(track) => {
                 let seed_id = track.id.clone();
-                self.queue = vec![track];
-                self.queue_index = Some(0);
-                self.rebuild_shuffle(Some(0));
-                let play_task = self.start_current_queue_track();
+                let play_task = self.replace_queue(vec![track], 0);
+                let queue_gen = Some(self.queue_gen);
                 if let Some(backend) = self.backend.clone() {
                     let radio_task = Task::perform(
                         async move {
@@ -1793,7 +1759,7 @@ impl TunerApp {
                                 .await
                                 .map_err(|e| e.to_string())
                         },
-                        Message::RadioLoaded,
+                        move |result| Message::RadioLoaded { queue_gen, result },
                     );
                     return Task::batch([play_task, radio_task]);
                 }
@@ -1806,10 +1772,7 @@ impl TunerApp {
                 let mut rng = rand::rng();
                 tracks.shuffle(&mut rng);
                 self.shuffle_enabled = true;
-                self.queue = tracks;
-                self.queue_index = Some(0);
-                self.rebuild_shuffle(Some(0));
-                self.start_current_queue_track()
+                self.play_list(tracks, 0)
             }
             Message::PlayWave => {
                 let mut pool: Vec<Track> = Vec::new();
@@ -1837,35 +1800,34 @@ impl TunerApp {
                 pool.retain(|t| seen.insert(t.id.clone()));
                 let mut rng = rand::rng();
                 pool.shuffle(&mut rng);
-                let seed_id = pool[0].id.clone();
-                self.queue = pool.into_iter().take(25).collect();
-                self.queue_index = Some(0);
-                self.rebuild_shuffle(Some(0));
-                let play_task = self.start_current_queue_track();
+                pool.truncate(25);
+                let play_task = self.replace_queue(pool, 0);
+                let queue_gen = Some(self.queue_gen);
                 if let Some(backend) = self.backend.clone() {
-                    let radio_task = Task::perform(
-                        async move { backend.get_radio_tracks(&seed_id).await.map_err(|e| e.to_string()) },
-                        Message::RadioLoaded,
-                    );
+                    let radio_task = self.recommend(backend, move |result| {
+                        Message::RadioLoaded { queue_gen, result }
+                    });
                     return Task::batch([play_task, radio_task]);
                 }
                 play_task
             }
             Message::PlayNext(track) => {
                 let insert_at = self.queue_index.map(|i| i + 1).unwrap_or(0).min(self.queue.len());
+                let order_at = self.shuffle_position().map_or(0, |p| p + 1);
                 self.queue.insert(insert_at, track.clone());
-                self.rebuild_shuffle(self.queue_index);
+                self.queue_origin.seeds.push(track.id.clone());
+                shuffle_insert(&mut self.shuffle_order, insert_at, order_at);
                 self.show_toast(format!("Playing \"{}\" next", track.title), ToastKind::Info);
                 self.preload_track_cover(&track)
             }
             Message::AddToQueue(track) => {
-                self.queue.push(track.clone());
+                self.append_to_queue([track.clone()]);
+                self.queue_origin.seeds.push(track.id.clone());
                 if self.queue_index.is_none() {
                     self.queue_index = Some(0);
                     self.rebuild_shuffle(Some(0));
                     return self.start_current_queue_track();
                 }
-                self.rebuild_shuffle(self.queue_index);
                 self.show_toast(format!("Added \"{}\" to queue", track.title), ToastKind::Info);
                 self.preload_track_cover(&track)
             }
@@ -1876,13 +1838,13 @@ impl TunerApp {
                 let count = tracks.len();
                 let was_empty = self.queue_index.is_none();
                 let covers: Vec<String> = tracks.iter().filter_map(|t| t.thumbnail_url.clone()).take(10).collect();
-                self.queue.extend(tracks);
+                self.queue_origin.seeds.extend(tracks.iter().map(|t| t.id.clone()));
+                self.append_to_queue(tracks);
                 if was_empty {
                     self.queue_index = Some(0);
                     self.rebuild_shuffle(Some(0));
                     return Task::batch([self.start_current_queue_track(), self.preload_covers(covers)]);
                 }
-                self.rebuild_shuffle(self.queue_index);
                 self.show_toast(format!("Added {count} tracks to queue"), ToastKind::Info);
                 self.preload_covers(covers)
             }
@@ -1890,30 +1852,37 @@ impl TunerApp {
                 if from < self.queue.len() && to < self.queue.len() && from != to {
                     let item = self.queue.remove(from);
                     self.queue.insert(to, item);
-                    if let Some(curr) = self.queue_index {
-                        self.queue_index = Some(adjust_index_after_move(curr, from, to));
+                    for idx in self.queue_index.iter_mut().chain(&mut self.shuffle_order) {
+                        *idx = adjust_index_after_move(*idx, from, to);
                     }
-                    self.rebuild_shuffle(self.queue_index);
                 }
                 Task::none()
             }
             Message::RemoveQueueItem(idx) => {
-                if idx < self.queue.len() {
-                    self.queue.remove(idx);
-                    if self.queue.is_empty() {
-                        self.queue_index = None;
-                        self.audio.send(AudioCommand::Stop);
-                    } else if let Some(curr) = self.queue_index {
-                        if idx < curr {
-                            self.queue_index = Some(curr - 1);
-                        } else if idx == curr {
-                            let next_idx = curr.min(self.queue.len() - 1);
-                            self.queue_index = Some(next_idx);
-                            self.rebuild_shuffle(Some(next_idx));
-                            return self.start_current_queue_track();
-                        }
+                if idx >= self.queue.len() {
+                    return Task::none();
+                }
+                // With shuffle on, the track after this one is not `idx + 1`.
+                let next_shuffled = self
+                    .shuffle_enabled
+                    .then(|| self.shuffle_position())
+                    .flatten()
+                    .and_then(|p| self.shuffle_order.get(p + 1).copied())
+                    .map(|n| if n > idx { n - 1 } else { n });
+                self.queue.remove(idx);
+                shuffle_remove(&mut self.shuffle_order, idx);
+                if self.queue.is_empty() {
+                    self.clear_playback();
+                    return Task::none();
+                }
+                match self.queue_index {
+                    Some(curr) if idx < curr => self.queue_index = Some(curr - 1),
+                    Some(curr) if idx == curr => {
+                        self.queue_index =
+                            Some(next_shuffled.unwrap_or(curr.min(self.queue.len() - 1)));
+                        return self.start_current_queue_track();
                     }
-                    self.rebuild_shuffle(self.queue_index);
+                    _ => {}
                 }
                 Task::none()
             }
@@ -1925,7 +1894,14 @@ impl TunerApp {
                 } else {
                     self.queue.clear();
                     self.queue_index = None;
+                    self.shuffle_order.clear();
                 }
+                self.queue_origin = QueueOrigin {
+                    playlist_id: None,
+                    seeds: self.queue.iter().map(|t| t.id.clone()).collect(),
+                };
+                // Drop radio tracks still being fetched for the old queue.
+                self.queue_gen += 1;
                 Task::none()
             }
             Message::StartRadio(video_id) => {
@@ -1940,7 +1916,7 @@ impl TunerApp {
                             .await
                             .map_err(|e| e.to_string())
                     },
-                    Message::RadioLoaded,
+                    |result| Message::RadioLoaded { queue_gen: None, result },
                 )
             }
             Message::StartArtistRadio(radio_id) => {
@@ -1955,34 +1931,31 @@ impl TunerApp {
                             .await
                             .map_err(|e| e.to_string())
                     },
-                    Message::RadioLoaded,
+                    |result| Message::RadioLoaded { queue_gen: None, result },
                 )
             }
-            Message::RadioLoaded(res) => match res {
+            Message::RadioLoaded { queue_gen, .. }
+                if queue_gen.is_some_and(|g| g != self.queue_gen) =>
+            {
+                Task::none()
+            }
+            Message::RadioLoaded { queue_gen, result } => match result {
                 Ok(tracks) if !tracks.is_empty() => {
                     let count = tracks.len();
-                    let was_stopped = self.status == PlaybackStatus::Stopped;
-                    if was_stopped || self.queue.is_empty() {
-                        self.queue = tracks;
-                        self.queue_index = Some(0);
-                        self.rebuild_shuffle(Some(0));
+                    let requested_while_idle =
+                        queue_gen.is_none() && self.status == PlaybackStatus::Stopped;
+                    if requested_while_idle || self.queue.is_empty() {
                         self.show_toast(format!("Loaded {count} radio tracks"), ToastKind::Info);
-                        self.start_current_queue_track()
+                        self.replace_queue(tracks, 0)
                     } else {
-                        let existing: HashSet<String> =
-                            self.queue.iter().map(|t| t.id.clone()).collect();
-                        let added: Vec<Track> = tracks
-                            .into_iter()
-                            .filter(|t| !existing.contains(&t.id))
-                            .collect();
+                        let added = self.without_queued(tracks);
                         let n = added.len();
                         let urls: Vec<String> = added
                             .iter()
                             .filter_map(|t| t.thumbnail_url.clone())
                             .take(12)
                             .collect();
-                        self.queue.extend(added);
-                        self.rebuild_shuffle(self.queue_index);
+                        self.append_to_queue(added);
                         if n > 0 {
                             self.show_toast(
                                 format!("Queued {n} radio tracks"),
@@ -2001,14 +1974,36 @@ impl TunerApp {
                     Task::none()
                 }
             },
+            Message::AutoplayLoaded { seq, result } => {
+                if seq != self.play_seq {
+                    // Something else was started in the meantime.
+                    return Task::none();
+                }
+                match result {
+                    Ok(tracks) => {
+                        let added = self.without_queued(tracks);
+                        self.append_to_queue(added);
+                    }
+                    Err(e) => self.show_toast(format!("Autoplay failed: {e}"), ToastKind::Error),
+                }
+                if let Some(next) = self.next_queue_index(false) {
+                    self.queue_index = Some(next);
+                    return self.start_current_queue_track();
+                }
+                self.audio.send(AudioCommand::FinishQueue);
+                Task::none()
+            }
 
             Message::StreamResolved { seq, track, result } => {
                 if seq != self.play_seq {
                     return Task::none();
                 }
+                self.resolving = false;
                 match result {
                     Ok(stream) => {
-                        let cache_path = if self.settings.max_audio_cache_mb > 0 {
+                        let cache_path = if let Some((path, _)) = self.downloads.get(&track.id) {
+                            Some(path)
+                        } else if self.settings.max_audio_cache_mb > 0 {
                             Some(self.paths.audio_path(
                                 &track.id,
                                 stream.itag,
@@ -2023,13 +2018,31 @@ impl TunerApp {
                             }
                         }
                         self.current_codec_label = Some(stream.codec_label.clone());
+                        let started_task = self.track_started(&track);
                         self.audio.send(AudioCommand::PlayStream {
                             track,
                             stream,
                             cache_path,
                         });
+                        if let Some(ms) = self.features.pending_seek_ms.take() {
+                            self.audio.send(AudioCommand::SeekMs(ms));
+                        }
+                        let paths = self.paths.clone();
+                        let max_mb = self.settings.max_audio_cache_mb;
+                        let prune_task = Task::perform(
+                            async move {
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    prune_audio_cache(&paths, max_mb);
+                                })
+                                .await;
+                            },
+                            |()| Message::Noop,
+                        );
+                        return Task::batch([started_task, prune_task]);
                     }
                     Err(e) => {
+                        // The previous track may still be playing.
+                        self.audio.send(AudioCommand::Stop);
                         self.status = PlaybackStatus::Stopped;
                         self.show_toast(format!("Playback failed: {e}"), ToastKind::Error);
                     }
@@ -2042,11 +2055,10 @@ impl TunerApp {
                     PlaybackStatus::Playing => self.audio.send(AudioCommand::Pause),
                     PlaybackStatus::Paused => self.audio.send(AudioCommand::Resume),
                     PlaybackStatus::Stopped => {
-                        if self.current_track.is_some() {
-                            return self.start_current_queue_track();
-                        } else if !self.queue.is_empty() {
-                            self.queue_index = Some(0);
-                            return self.start_current_queue_track();
+                        if !self.queue.is_empty() {
+                            self.queue_index.get_or_insert(0);
+                            let resume_ms = self.features.resume_ms.unwrap_or(0);
+                            return self.start_queue_track_at(resume_ms);
                         }
                     }
                     PlaybackStatus::Loading => {}
@@ -2056,10 +2068,7 @@ impl TunerApp {
             Message::NextTrack => self.advance_track(true),
             Message::PrevTrack => {
                 if self.position_ms > 3500 {
-                    self.audio.send(AudioCommand::SeekMs(0));
-                    self.position_ms = 0;
-                    self.smooth_position_ms = 0.0;
-                    return Task::none();
+                    return self.update(Message::SeekToMs(0));
                 }
                 self.prev_track()
             }
@@ -2078,18 +2087,26 @@ impl TunerApp {
             }
             Message::SeekReleased => {
                 if let Some(frac) = self.seeking_preview.take() {
-                    let target_ms = (f64::from(frac) * self.duration_ms as f64) as u64;
-                    self.position_ms = target_ms;
-                    self.smooth_position_ms = target_ms as f64;
-                    self.audio.send(AudioCommand::SeekMs(target_ms));
-                    self.media_keys
-                        .lock()
-                        .update_playback(self.status, target_ms);
-                    self.sync_discord_presence();
+                    if self.duration_ms > 0 {
+                        let target_ms = (f64::from(frac) * self.duration_ms as f64) as u64;
+                        return self.update(Message::SeekToMs(target_ms));
+                    }
                 }
                 Task::none()
             }
             Message::SeekToMs(ms) => {
+                if self.features.resume_ms.is_some() && self.duration_ms > 0 {
+                    self.set_resume_position(ms.min(self.duration_ms));
+                    return Task::none();
+                }
+                if self.resolving || self.status == PlaybackStatus::Stopped {
+                    return Task::none();
+                }
+                let ms = if self.duration_ms > 0 {
+                    ms.min(self.duration_ms)
+                } else {
+                    ms
+                };
                 self.position_ms = ms;
                 self.smooth_position_ms = ms as f64;
                 self.audio.send(AudioCommand::SeekMs(ms));
@@ -2098,6 +2115,9 @@ impl TunerApp {
                 Task::none()
             }
             Message::VolumeChanged(v) => {
+                if !v.is_finite() {
+                    return Task::none();
+                }
                 let vol = v.clamp(0.0, 1.0);
                 self.settings.volume = vol;
                 if self.muted && vol > 0.0 {
@@ -2106,7 +2126,7 @@ impl TunerApp {
                 }
                 self.audio.send(AudioCommand::SetVolume(vol));
                 self.media_keys.lock().set_volume(vol);
-                let _ = save_settings(&self.paths, &self.settings);
+                self.settings_dirty = true;
                 Task::none()
             }
             Message::ToggleMute => {
@@ -2126,7 +2146,15 @@ impl TunerApp {
                             return Task::none();
                         }
                     }
+                    if self.resolving {
+                        // Still about the track being replaced.
+                        return Task::none();
+                    }
                     self.status = status;
+                    if status == PlaybackStatus::Stopped {
+                        self.position_ms = 0;
+                        self.smooth_position_ms = 0.0;
+                    }
                     if codec_label.is_some() {
                         self.current_codec_label = codec_label;
                     }
@@ -2143,14 +2171,22 @@ impl TunerApp {
                     buffered_ratio,
                     spectrum,
                 } => {
+                    if self.resolving
+                        || self.current_track.as_ref().is_none_or(|t| t.id != track_id)
+                    {
+                        // The previous track keeps playing while the next resolves.
+                        return Task::none();
+                    }
                     let delta = position_ms.saturating_sub(self.position_ms);
                     if delta > 0 && delta < 1500 && self.status == PlaybackStatus::Playing {
                         self.listen_accum_ms += delta;
+                        self.features.heard_ms += delta;
                         if self.listen_accum_ms >= 5000 {
                             let secs = self.listen_accum_ms / 1000;
                             self.listen_accum_ms %= 1000;
                             self.library.add_listen_secs(&track_id, secs);
-                            let _ = save_library(&self.paths, &self.library);
+                            self.library_dirty_since
+                                .get_or_insert_with(std::time::Instant::now);
                         }
                     }
                     self.position_ms = position_ms;
@@ -2160,6 +2196,8 @@ impl TunerApp {
                     }
                     self.buffered_ratio = buffered_ratio;
                     self.spectrum = spectrum;
+
+                    let progress_task = self.track_progress();
 
                     // Auto-scroll synced lyrics when active line advances
                     if self.settings.lyrics_auto_scroll && self.lyrics_visible() {
@@ -2171,30 +2209,31 @@ impl TunerApp {
                                 if active_idx != self.last_scrolled_lyric {
                                     self.last_scrolled_lyric = active_idx;
                                     if let Some(idx) = active_idx {
-                                        let row_h = f32::from(self.settings.lyrics_font_size) * 2.15 + 16.0;
-                                        let target_y = (idx as f32 * row_h - 140.0).max(0.0);
-                                        return operation::scroll_to(
+                                        let scroll_task = crate::ui::scroll::reveal(
                                             self.lyrics_scroll_id.clone(),
-                                            scrollable::AbsoluteOffset {
-                                                x: None,
-                                                y: Some(target_y),
-                                            },
+                                            crate::ui::views::lyrics_line_id(idx),
                                         );
+                                        return Task::batch([progress_task, scroll_task]);
                                     }
                                 }
                             }
                         }
                     }
-                    Task::none()
+                    progress_task
                 }
                 AudioEvent::TrackFinished(tid) => {
-                    if self.current_track.as_ref().map(|t| t.id.as_str()) == Some(tid.as_str()) {
+                    if !self.resolving
+                        && self.current_track.as_ref().is_some_and(|t| t.id == tid)
+                    {
+                        if self.sleep_after_track() {
+                            return Task::none();
+                        }
                         if self.repeat_mode == RepeatMode::One {
                             self.position_ms = 0;
                             self.smooth_position_ms = 0.0;
-                            self.audio.send(AudioCommand::SeekMs(0));
-                            self.audio.send(AudioCommand::Resume);
-                            return Task::none();
+                            self.audio.send(AudioCommand::Restart);
+                            self.reset_scrobble();
+                            return self.announce_now_playing();
                         }
                         return self.advance_track(false);
                     }
@@ -2211,19 +2250,17 @@ impl TunerApp {
             },
 
             Message::MediaKeyEvt(evt) => match evt {
-                MediaControlEvent::Play => {
-                    self.audio.send(AudioCommand::Resume);
-                    Task::none()
+                MediaControlEvent::Play if self.status != PlaybackStatus::Playing => {
+                    self.update(Message::TogglePlayPause)
                 }
-                MediaControlEvent::Pause => {
-                    self.audio.send(AudioCommand::Pause);
-                    Task::none()
+                MediaControlEvent::Pause if self.status == PlaybackStatus::Playing => {
+                    self.update(Message::TogglePlayPause)
                 }
                 MediaControlEvent::Toggle => self.update(Message::TogglePlayPause),
                 MediaControlEvent::Next => self.update(Message::NextTrack),
                 MediaControlEvent::Previous => self.update(Message::PrevTrack),
                 MediaControlEvent::Stop => {
-                    self.audio.send(AudioCommand::Stop);
+                    self.halt_playback();
                     Task::none()
                 }
                 MediaControlEvent::Seek(dir) => {
@@ -2246,6 +2283,8 @@ impl TunerApp {
                 MediaControlEvent::SetPosition(pos) => {
                     self.update(Message::SeekToMs(pos.0.as_millis() as u64))
                 }
+                MediaControlEvent::Raise => self.show_main_window(),
+                MediaControlEvent::Quit => self.quit(),
                 MediaControlEvent::SetVolume(v) => {
                     self.update(Message::VolumeChanged(v as f32))
                 }
@@ -2263,9 +2302,10 @@ impl TunerApp {
                 }) = evt
                 {
                     if modifiers.control() && matches!(key.as_ref(), Key::Character("k") | Key::Character("K")) {
-                        self.route = Route::Search;
-                        self.cinema_mode = false;
-                        return operation::focus(self.search_input_id.clone());
+                        return self.update(Message::Navigate(Route::Search));
+                    }
+                    if modifiers.control() || modifiers.alt() || modifiers.logo() {
+                        return Task::none();
                     }
                     match key.as_ref() {
                         Key::Named(key::Named::Space) => {
@@ -2276,8 +2316,7 @@ impl TunerApp {
                             return self.update(Message::SeekToMs(target));
                         }
                         Key::Named(key::Named::ArrowRight) => {
-                            let target = (self.position_ms + 5000).min(self.duration_ms);
-                            return self.update(Message::SeekToMs(target));
+                            return self.update(Message::SeekToMs(self.position_ms + 5000));
                         }
                         Key::Named(key::Named::ArrowUp) if modifiers == Modifiers::NONE => {
                             return self.update(Message::VolumeChanged(self.settings.volume + 0.05));
@@ -2295,9 +2334,7 @@ impl TunerApp {
                         Key::Character("/") | Key::Character("f") | Key::Character("F")
                             if modifiers == Modifiers::NONE =>
                         {
-                            self.route = Route::Search;
-                            self.cinema_mode = false;
-                            return operation::focus(self.search_input_id.clone());
+                            return self.update(Message::Navigate(Route::Search));
                         }
                         Key::Character("m") | Key::Character("M") => {
                             return self.update(Message::ToggleMute);
@@ -2330,6 +2367,7 @@ impl TunerApp {
                         }
                     }
                     self.lyrics = result;
+                    return self.load_lyrics_extras();
                 }
                 Task::none()
             }
@@ -2340,23 +2378,19 @@ impl TunerApp {
                 Task::none()
             }
 
+            Message::CoverColors { url, colors } => {
+                let current = self.current_track.as_ref().and_then(|t| t.thumbnail_url.as_ref());
+                // No colours yet means the cover is still downloading.
+                if colors.is_some() && current == Some(&url) {
+                    self.cover_colors = colors;
+                }
+                Task::none()
+            }
             Message::CoverLoaded { url, bytes } => {
                 self.cover_pending.remove(&url);
                 if let Some(bytes) = bytes {
-                    save_cached_cover(&self.paths, &url, &bytes);
-                    let handle = iced_image::Handle::from_bytes(bytes.clone());
-                    self.covers.insert(url.clone(), handle);
-                    if let Some(pal) = extract_cover_palette(&bytes) {
-                        self.cover_palettes.insert(url.clone(), pal);
-                        if self
-                            .current_track
-                            .as_ref()
-                            .and_then(|t| t.thumbnail_url.as_deref())
-                            == Some(url.as_str())
-                        {
-                            self.dynamic_palette = Some(pal);
-                        }
-                    }
+                    self.covers
+                        .insert(url.clone(), iced_image::Handle::from_bytes(bytes));
 
                     if self
                         .current_track
@@ -2368,14 +2402,15 @@ impl TunerApp {
                         self.media_keys
                             .lock()
                             .update_metadata(self.current_track.as_ref(), Some(&cover_path));
+                        return self.refresh_cover_colors();
                     }
                 }
                 Task::none()
             }
 
             Message::ToggleLike(track) => {
-                let liked = self.library.toggle_like(track.clone());
-                let _ = save_library(&self.paths, &self.library);
+                let liked = !self.is_liked(&track.id);
+                let sync_task = self.set_liked(&track, liked);
                 self.show_toast(
                     if liked {
                         format!("Liked \"{}\"", track.title)
@@ -2384,7 +2419,7 @@ impl TunerApp {
                     },
                     ToastKind::Info,
                 );
-                Task::none()
+                sync_task
             }
             Message::ToggleSaveAlbum(album) => {
                 let saved = self.library.toggle_save_album(album.clone());
@@ -2413,9 +2448,10 @@ impl TunerApp {
                 Task::none()
             }
             Message::OpenAddToPlaylist(track) => {
+                let playlists_task = self.load_account_playlists(&track.id);
                 self.add_to_playlist_modal = Some(track);
                 self.new_playlist_name.clear();
-                Task::none()
+                playlists_task
             }
             Message::CloseAddToPlaylist => {
                 self.add_to_playlist_modal = None;
@@ -2469,7 +2505,10 @@ impl TunerApp {
             Message::DeleteLocalPlaylist(id) => {
                 self.library.playlists.retain(|p| p.id != id);
                 let _ = save_library(&self.paths, &self.library);
-                if matches!(&self.route, Route::Playlist { id: pid, is_local: true } if pid == &id) {
+                let deleted = Route::Playlist { id, is_local: true };
+                self.history_stack.retain(|r| *r != deleted);
+                self.forward_stack.retain(|r| *r != deleted);
+                if self.route == deleted {
                     self.route = Route::Playlists;
                 }
                 self.show_toast("Playlist deleted", ToastKind::Info);
@@ -2658,7 +2697,7 @@ impl TunerApp {
                         enabled: self.settings.eq_enabled,
                         gains: self.settings.eq_gains,
                     });
-                    let _ = save_settings(&self.paths, &self.settings);
+                    self.settings_dirty = true;
                 }
                 self.preserve_settings_scroll()
             }
@@ -2688,6 +2727,11 @@ impl TunerApp {
                 let _ = save_settings(&self.paths, &self.settings);
                 self.preserve_settings_scroll()
             }
+            Message::ToggleGradientFromCover(v) => {
+                self.settings.gradient_from_cover = v;
+                let _ = save_settings(&self.paths, &self.settings);
+                Task::batch([self.refresh_cover_colors(), self.preserve_settings_scroll()])
+            }
             Message::ToggleVisualizer(v) => {
                 self.settings.visualizer_enabled = v;
                 let _ = save_settings(&self.paths, &self.settings);
@@ -2713,13 +2757,13 @@ impl TunerApp {
             Message::SetMaxCacheMb(mb) => {
                 self.settings.max_audio_cache_mb = mb;
                 prune_audio_cache(&self.paths, mb);
+                self.refresh_cache_usage();
                 let _ = save_settings(&self.paths, &self.settings);
                 Task::none()
             }
             Message::ClearCaches => {
                 clear_all_caches(&self.paths);
-                self.covers.clear();
-                self.cover_palettes.clear();
+                self.refresh_cache_usage();
                 self.show_toast("Cleared audio, cover, and lyrics caches", ToastKind::Info);
                 Task::none()
             }
@@ -2804,6 +2848,10 @@ impl TunerApp {
                 self.update_finished = false;
                 self.update_error = None;
                 self.update_progress = 0.04;
+                self.downloaded_update = None;
+                if crate::updater::is_packaged() {
+                    return self.start_installer_download();
+                }
                 self.update_status_text = "Starting update script…".to_string();
                 let tag = self
                     .available_update
@@ -2816,6 +2864,18 @@ impl TunerApp {
                 if !status.is_empty() {
                     self.update_status_text = status;
                 }
+                Task::none()
+            }
+            Message::UpdateDownloaded(path) => {
+                self.update_installing = false;
+                self.update_finished = true;
+                self.update_progress = 1.0;
+                self.update_status_text = if cfg!(target_os = "windows") {
+                    "Ready to install. Tuner will close, update and reopen.".to_string()
+                } else {
+                    "Ready to install. Tuner will close and open the installer.".to_string()
+                };
+                self.downloaded_update = Some(path);
                 Task::none()
             }
             Message::UpdateFinished(res) => {
@@ -2847,6 +2907,20 @@ impl TunerApp {
                 Task::none()
             }
             Message::RestartApp => {
+                self.flush_pending_saves(true);
+                if let Some(path) = &self.downloaded_update {
+                    return match crate::updater::launch_installer(path) {
+                        Ok(()) => {
+                            crate::instance::release();
+                            iced::exit()
+                        }
+                        Err(e) => {
+                            self.update_error = Some(e.to_string());
+                            Task::none()
+                        }
+                    };
+                }
+                crate::instance::release();
                 if relaunch_installed_app() {
                     iced::exit()
                 } else {
@@ -2870,8 +2944,8 @@ impl TunerApp {
 
         if Some(window_id) == self.popup_window_id {
             let popup_bg = canvas(AmbientBackdrop {
-                primary: palette.accent,
-                secondary: palette.accent_secondary,
+                primary: palette.glow,
+                secondary: palette.glow_secondary,
                 energy,
                 enabled: self.settings.ui_mode == UiMode::Gradient,
             })
@@ -2897,8 +2971,8 @@ impl TunerApp {
 
         let gradient_bg = self.settings.ui_mode == UiMode::Gradient && !self.displayed_cinema;
         let backdrop = canvas(AmbientBackdrop {
-            primary: palette.accent,
-            secondary: palette.accent_secondary,
+            primary: palette.glow,
+            secondary: palette.glow_secondary,
             energy,
             enabled: (self.auth_state != AuthState::Authenticated
                 && self.settings.ambient_backdrop)
@@ -2976,23 +3050,315 @@ impl TunerApp {
         });
     }
 
-    fn refresh_open_local_playlist(&mut self, playlist_id: &str) {
-        if let Route::Playlist { id, is_local: true } = &self.route {
-            if id == playlist_id {
-                if let Some(pl) = self.library.playlists.iter().find(|p| p.id == playlist_id) {
-                    self.current_playlist = Some(PlaylistDetail {
-                        id: pl.id.clone(),
-                        title: pl.name.clone(),
-                        author: Some("Local Playlist".to_string()),
-                        description: (!pl.description.is_empty()).then(|| pl.description.clone()),
-                        thumbnail_url: pl.tracks.first().and_then(|t| t.thumbnail_url.clone()),
-                        track_count: Some(pl.tracks.len() as u64),
-                        tracks: pl.tracks.clone(),
-                        is_local: true,
-                    });
-                }
+    pub fn has_credentials(&self) -> bool {
+        !self.settings.ytm_cookie.trim().is_empty() || self.settings.ytm_oauth.is_some()
+    }
+
+    /// Shows a sign-in problem without kicking an already signed-in user back to
+    /// the login screen.
+    fn report_auth_error(&mut self, message: String) {
+        if self.auth_state == AuthState::Authenticated {
+            self.show_toast(message, ToastKind::Error);
+        } else {
+            self.auth_state = AuthState::LoggedOut {
+                error: Some(message),
+            };
+        }
+    }
+
+    fn init_backend_task(&self) -> Task<Message> {
+        let cache_dir = self.paths.ytm_cache_dir.clone();
+        let cookie = self.settings.ytm_cookie.clone();
+        let oauth = self.settings.ytm_oauth.clone();
+        Task::perform(
+            async move {
+                YtmBackend::new(cache_dir, cookie, oauth)
+                    .await
+                    .map_err(|e| e.to_string())
+            },
+            Message::BackendReady,
+        )
+    }
+
+    /// Signs the backend in with the credentials in settings and verifies them,
+    /// creating the backend first if startup could not.
+    fn authenticate_task(&mut self) -> Task<Message> {
+        self.auth_state = AuthState::Checking;
+        self.auth_submitting = true;
+        let Some(backend) = self.backend.clone() else {
+            return self.init_backend_task();
+        };
+        let cookie = self.settings.ytm_cookie.clone();
+        let oauth = self.settings.ytm_oauth.clone();
+        Task::perform(
+            async move {
+                backend
+                    .set_credentials(cookie, oauth)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                backend.verify_authenticated().await.map_err(|e| e.to_string())
+            },
+            Message::AuthCompleted,
+        )
+    }
+
+    fn save_settings_now(&mut self) {
+        self.settings_dirty = false;
+        if let Err(e) = save_settings(&self.paths, &self.settings) {
+            tracing::warn!("Could not save settings: {e}");
+        }
+    }
+
+    /// Writes changes that arrive too often to save one by one (slider drags,
+    /// listening time).
+    fn flush_pending_saves(&mut self, force: bool) {
+        const LIBRARY_SAVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+        if self.settings_dirty {
+            self.save_settings_now();
+        }
+        if force {
+            self.save_session();
+        }
+        if self
+            .library_dirty_since
+            .is_some_and(|since| force || since.elapsed() >= LIBRARY_SAVE_INTERVAL)
+        {
+            self.library_dirty_since = None;
+            if let Err(e) = save_library(&self.paths, &self.library) {
+                tracing::warn!("Could not save library: {e}");
             }
         }
+    }
+
+    /// Navigates to `next`, recording the current route in the history.
+    fn go_to(&mut self, next: Route) {
+        if self.route == next {
+            self.cinema_mode = false;
+            return;
+        }
+        let prev = self.route.clone();
+        self.history_stack.push(prev);
+        self.forward_stack.clear();
+        self.enter_route(next);
+    }
+
+    fn enter_route(&mut self, route: Route) {
+        self.route = route;
+        self.view_transition = 0.0;
+        self.cinema_mode = false;
+        self.collection_filter.clear();
+        if self.route == Route::Settings {
+            self.refresh_cache_usage();
+        }
+    }
+
+    /// Reloads detail data after back/forward unless it is already the right one.
+    fn load_detail_if_stale(&mut self) -> Task<Message> {
+        let route = Some(&self.route);
+        if self.loaded_detail.as_ref() == route || self.loading_detail.as_ref() == route {
+            return Task::none();
+        }
+        self.load_detail()
+    }
+
+    /// Fetches the data shown by the current album/artist/playlist/genre route.
+    fn load_detail(&mut self) -> Task<Message> {
+        let route = self.route.clone();
+        if !matches!(
+            route,
+            Route::Album(_) | Route::Artist(_) | Route::Playlist { .. } | Route::Genre { .. }
+        ) {
+            return Task::none();
+        }
+
+        self.detail_seq += 1;
+        let seq = self.detail_seq;
+        self.loaded_detail = None;
+        self.loading_detail = None;
+        self.detail_loading = false;
+        self.current_album = None;
+        self.current_artist = None;
+        self.current_playlist = None;
+        self.current_genre = None;
+
+        if let Route::Playlist { id, is_local: true } = &route {
+            self.current_playlist = self.local_playlist_detail(id);
+            let urls = self
+                .current_playlist
+                .iter()
+                .flat_map(|pl| &pl.tracks)
+                .filter_map(|t| t.thumbnail_url.clone())
+                .take(20)
+                .collect();
+            return self.preload_covers(urls);
+        }
+
+        let Some(backend) = self.backend.clone() else {
+            return Task::none();
+        };
+        self.detail_loading = true;
+        self.loading_detail = Some(route.clone());
+        match route {
+            Route::Album(id) => Task::perform(
+                async move { backend.get_album(&id).await.map_err(|e| e.to_string()) },
+                move |res| Message::AlbumLoaded(seq, res),
+            ),
+            Route::Artist(id) => Task::perform(
+                async move { backend.get_artist(&id).await.map_err(|e| e.to_string()) },
+                move |res| Message::ArtistLoaded(seq, res),
+            ),
+            Route::Playlist { id, .. } => Task::perform(
+                async move { backend.get_playlist(&id).await.map_err(|e| e.to_string()) },
+                move |res| Message::PlaylistLoaded(seq, res),
+            ),
+            Route::Genre { id, .. } => Task::perform(
+                async move { backend.get_genre(&id).await.map_err(|e| e.to_string()) },
+                move |res| Message::GenreLoaded(seq, res),
+            ),
+            _ => Task::none(),
+        }
+    }
+
+    /// Returns whether a detail response is still wanted, and if so marks the
+    /// load as finished.
+    fn finish_detail(&mut self, seq: u64, ok: bool) -> bool {
+        if seq != self.detail_seq {
+            return false;
+        }
+        self.detail_loading = false;
+        let route = self.loading_detail.take();
+        self.loaded_detail = if ok { route } else { None };
+        true
+    }
+
+    fn local_playlist_detail(&self, playlist_id: &str) -> Option<PlaylistDetail> {
+        let pl = self.library.playlists.iter().find(|p| p.id == playlist_id)?;
+        Some(PlaylistDetail {
+            id: pl.id.clone(),
+            title: pl.name.clone(),
+            author: Some("Local Playlist".to_string()),
+            description: (!pl.description.is_empty()).then(|| pl.description.clone()),
+            thumbnail_url: pl.tracks.first().and_then(|t| t.thumbnail_url.clone()),
+            track_count: Some(pl.tracks.len() as u64),
+            tracks: pl.tracks.clone(),
+            is_local: true,
+        })
+    }
+
+    fn refresh_open_local_playlist(&mut self, playlist_id: &str) {
+        if matches!(&self.route, Route::Playlist { id, is_local: true } if id == playlist_id) {
+            if let Some(detail) = self.local_playlist_detail(playlist_id) {
+                self.current_playlist = Some(detail);
+            }
+        }
+    }
+
+    fn refresh_cache_usage(&mut self) {
+        let mb = |bytes: u64| bytes as f64 / (1024.0 * 1024.0);
+        let (audio, covers, lyrics) = cache_usage_bytes(&self.paths);
+        self.cache_usage_mb = (mb(audio), mb(covers), mb(lyrics));
+    }
+
+    /// Stops playback, including a track whose stream is still being resolved.
+    fn halt_playback(&mut self) {
+        self.play_seq += 1;
+        self.resolving = false;
+        self.features.resume_ms = None;
+        self.audio.send(AudioCommand::Stop);
+        self.status = PlaybackStatus::Stopped;
+        self.position_ms = 0;
+        self.smooth_position_ms = 0.0;
+        self.seeking_preview = None;
+    }
+
+    /// Stops playback and empties the player and queue.
+    fn clear_playback(&mut self) {
+        self.halt_playback();
+        self.queue_gen += 1;
+        self.queue.clear();
+        self.queue_index = None;
+        self.shuffle_order.clear();
+        self.current_track = None;
+        self.current_codec_label = None;
+        self.duration_ms = 0;
+        self.buffered_ratio = 0.0;
+        self.lyrics = None;
+        self.features.lyrics_extras = None;
+        self.lyrics_loading = false;
+        self.media_keys.lock().update_metadata(None, None);
+        self.sync_tray_title();
+    }
+
+    fn start_installer_download(&mut self) -> Task<Message> {
+        let Some(update) = self.available_update.clone() else {
+            self.update_installing = false;
+            return Task::none();
+        };
+        let Some(asset) = update.asset else {
+            self.update_installing = false;
+            self.update_error = Some(if open_external_url(&update.url) {
+                "This release has no installer for your system. Opened its page instead.".to_string()
+            } else {
+                format!("This release has no installer for your system: {}", update.url)
+            });
+            return Task::none();
+        };
+        self.update_status_text = "Downloading update…".to_string();
+        let http = self.http.clone();
+        let dir = self.paths.cache_dir.join("updates");
+        Task::stream(stream::channel(16, async move |mut out| {
+            use iced::futures::sink::SinkExt;
+            let mut progress_out = out.clone();
+            let result = crate::updater::download(&http, &asset, &dir, |progress| {
+                let status = String::new();
+                // Skipping a step is fine if the UI is busy.
+                let _ = progress_out.try_send(Message::UpdateProgress { progress, status });
+            })
+            .await;
+            let _ = out
+                .send(match result {
+                    Ok(path) => Message::UpdateDownloaded(path),
+                    Err(e) => Message::UpdateFinished(Err(format!("{e:#}"))),
+                })
+                .await;
+        }))
+    }
+
+    fn replace_queue(&mut self, tracks: Vec<Track>, index: usize) -> Task<Message> {
+        self.queue_origin = QueueOrigin {
+            playlist_id: None,
+            seeds: tracks.iter().map(|t| t.id.clone()).collect(),
+        };
+        self.queue = tracks;
+        self.queue_gen += 1;
+        self.queue_index = Some(index);
+        self.rebuild_shuffle(Some(index));
+        self.start_current_queue_track()
+    }
+
+    /// Appends tracks, slotting each into a random upcoming shuffle position so
+    /// tracks that already played are not scheduled again.
+    fn append_to_queue(&mut self, tracks: impl IntoIterator<Item = Track>) {
+        let first_upcoming = self.shuffle_position().map_or(0, |p| p + 1);
+        let mut rng = rand::rng();
+        for track in tracks {
+            let at = rng.random_range(first_upcoming..=self.shuffle_order.len());
+            shuffle_insert(&mut self.shuffle_order, self.queue.len(), at);
+            self.queue.push(track);
+        }
+    }
+
+    fn without_queued(&self, tracks: Vec<Track>) -> Vec<Track> {
+        let queued: HashSet<&str> = self.queue.iter().map(|t| t.id.as_str()).collect();
+        tracks
+            .into_iter()
+            .filter(|t| !queued.contains(t.id.as_str()))
+            .collect()
+    }
+
+    fn shuffle_position(&self) -> Option<usize> {
+        let curr = self.queue_index?;
+        self.shuffle_order.iter().position(|&x| x == curr)
     }
 
     fn fetch_home_task(&mut self) -> Task<Message> {
@@ -3028,30 +3394,43 @@ impl TunerApp {
         }
         let cat = self.search_category;
         self.search_loading = true;
+        self.search_seq += 1;
+        let seq = self.search_seq;
         Task::perform(
             async move { backend.search(&q, cat).await.map_err(|e| e.to_string()) },
-            Message::SearchCompleted,
+            move |result| Message::SearchCompleted(seq, result),
         )
     }
 
     fn start_current_queue_track(&mut self) -> Task<Message> {
+        self.start_queue_track_at(0)
+    }
+
+    fn start_queue_track_at(&mut self, position_ms: u64) -> Task<Message> {
         let Some(idx) = self.queue_index else {
             return Task::none();
         };
         let Some(track) = self.queue.get(idx).cloned() else {
             return Task::none();
         };
-        let Some(backend) = self.backend.clone() else {
-            self.show_toast("YouTube Music backend still initializing", ToastKind::Info);
+        let ready = self.ready_stream(&track.id);
+        let backend = self.backend.clone();
+        if ready.is_none() && backend.is_none() {
+            self.show_toast("Not connected to YouTube Music yet", ToastKind::Info);
             return Task::none();
-        };
+        }
 
+        self.features.resume_ms = None;
+        self.features.pending_seek_ms = (position_ms > 0).then_some(position_ms);
+        self.features.lyrics_extras = None;
         self.play_seq += 1;
         let seq = self.play_seq;
+        self.resolving = true;
+        self.seeking_preview = None;
         self.current_track = Some(track.clone());
         self.status = PlaybackStatus::Loading;
-        self.position_ms = 0;
-        self.smooth_position_ms = 0.0;
+        self.position_ms = position_ms;
+        self.smooth_position_ms = position_ms as f64;
         self.duration_ms = u64::from(track.duration_secs.unwrap_or(0)) * 1000;
         self.buffered_ratio = 0.0;
         self.spectrum = [0.0; SPECTRUM_BANDS];
@@ -3065,48 +3444,45 @@ impl TunerApp {
         self.library.record_play(&track);
         let _ = save_library(&self.paths, &self.library);
 
-        // Update cover / dynamic palette / media keys immediately if cover already cached
         let cover_path = track
             .thumbnail_url
             .as_deref()
             .map(|u| self.paths.cover_path(u));
-        if let Some(u) = &track.thumbnail_url {
-            if let Some(pal) = self.cover_palettes.get(u).copied() {
-                self.dynamic_palette = Some(pal);
-            } else if let Some(bytes) = load_cached_cover(&self.paths, u) {
-                if let Some(pal) = extract_cover_palette(&bytes) {
-                    self.cover_palettes.insert(u.clone(), pal);
-                    self.dynamic_palette = Some(pal);
-                }
-            }
-        }
         {
             let mut mk = self.media_keys.lock();
             mk.update_metadata(Some(&track), cover_path.as_deref());
             mk.update_playback(PlaybackStatus::Loading, 0);
         }
 
-        let quality = self.settings.audio_quality;
-        let t_for_stream = track.clone();
-        let backend_stream = backend.clone();
-        let stream_task = Task::perform(
-            async move {
-                let res = backend_stream
-                    .resolve_stream(&t_for_stream.id, quality)
-                    .await
-                    .map_err(|e| e.to_string());
-                (seq, t_for_stream, res)
-            },
-            |(seq, track, result)| Message::StreamResolved { seq, track, result },
-        );
+        let stream_task = match (ready, backend) {
+            (Some(stream), _) => {
+                let (track, result) = (track.clone(), Ok(stream));
+                Task::done(Message::StreamResolved { seq, track, result })
+            }
+            (None, Some(backend)) => {
+                let quality = self.settings.audio_quality;
+                let t_for_stream = track.clone();
+                Task::perform(
+                    async move {
+                        let res = backend
+                            .resolve_stream(&t_for_stream.id, quality)
+                            .await
+                            .map_err(|e| e.to_string());
+                        (seq, t_for_stream, res)
+                    },
+                    |(seq, track, result)| Message::StreamResolved { seq, track, result },
+                )
+            }
+            (None, None) => Task::none(),
+        };
 
-        let lyrics_task = self.fetch_lyrics_task(&track, backend);
+        let lyrics_task = self.fetch_lyrics_task(&track);
         let cover_task = self.preload_track_cover(&track);
 
-        Task::batch([stream_task, lyrics_task, cover_task])
+        Task::batch([stream_task, lyrics_task, cover_task, self.refresh_cover_colors()])
     }
 
-    fn fetch_lyrics_task(&self, track: &Track, backend: YtmBackend) -> Task<Message> {
+    fn fetch_lyrics_task(&self, track: &Track) -> Task<Message> {
         let track_id = track.id.clone();
         if let Some(cached) = load_cached_lyrics(&self.paths, &track_id) {
             return Task::done(Message::LyricsLoaded {
@@ -3116,6 +3492,7 @@ impl TunerApp {
         }
 
         let track_clone = track.clone();
+        let backend = self.backend.clone();
         let client = self.lyrics_client.clone();
         let use_lrclib = self.settings.lrclib_enabled;
         let use_ytm = self.settings.ytm_lyrics_fallback;
@@ -3126,7 +3503,7 @@ impl TunerApp {
                 if use_lrclib {
                     result = client.fetch_from_lrclib(&track_clone).await;
                 }
-                if result.is_none() && use_ytm {
+                if let Some(backend) = backend.filter(|_| result.is_none() && use_ytm) {
                     result = backend.get_ytm_lyrics(&track_clone).await;
                 }
                 (track_id, result)
@@ -3135,57 +3512,46 @@ impl TunerApp {
         )
     }
 
+    fn next_queue_index(&self, manual: bool) -> Option<usize> {
+        let wrap = self.repeat_mode == RepeatMode::All;
+        if self.shuffle_enabled && !self.shuffle_order.is_empty() {
+            let pos = self.shuffle_position().unwrap_or(0);
+            self.shuffle_order
+                .get(pos + 1)
+                .or_else(|| self.shuffle_order.first().filter(|_| wrap || manual))
+                .copied()
+        } else {
+            let next = self.queue_index.unwrap_or(0) + 1;
+            if next < self.queue.len() {
+                Some(next)
+            } else {
+                (wrap && !self.queue.is_empty()).then_some(0)
+            }
+        }
+    }
+
     fn advance_track(&mut self, manual: bool) -> Task<Message> {
         if self.queue.is_empty() {
             return Task::none();
         }
-        let next_idx = if self.shuffle_enabled && !self.shuffle_order.is_empty() {
-            let pos = self
-                .queue_index
-                .and_then(|qi| self.shuffle_order.iter().position(|&x| x == qi))
-                .unwrap_or(0);
-            if pos + 1 < self.shuffle_order.len() {
-                Some(self.shuffle_order[pos + 1])
-            } else if self.repeat_mode == RepeatMode::All || manual {
-                Some(self.shuffle_order[0])
-            } else {
-                None
-            }
-        } else {
-            let curr = self.queue_index.unwrap_or(0);
-            if curr + 1 < self.queue.len() {
-                Some(curr + 1)
-            } else if self.repeat_mode == RepeatMode::All {
-                Some(0)
-            } else {
-                None
-            }
-        };
-
-        if let Some(ni) = next_idx {
-            self.queue_index = Some(ni);
-            self.start_current_queue_track()
-        } else if self.settings.autoplay_radio {
-            if let (Some(curr), Some(backend)) = (self.current_track.clone(), self.backend.clone()) {
-                let seed_id = curr.id;
-                let existing: HashSet<String> = self.queue.iter().map(|t| t.id.clone()).collect();
-                return Task::perform(
-                    async move {
-                        let tracks = backend.get_radio_tracks(&seed_id).await.map_err(|e| e.to_string())?;
-                        Ok(tracks.into_iter().filter(|t| !existing.contains(&t.id)).collect())
-                    },
-                    |res: Result<Vec<Track>, String>| match res {
-                        Ok(new_tracks) if !new_tracks.is_empty() => Message::RadioLoaded(Ok(new_tracks)),
-                        Ok(_) => Message::Noop,
-                        Err(e) => Message::RadioLoaded(Err(e)),
-                    },
-                );
-            }
-            Task::none()
-        } else {
-            self.audio.send(AudioCommand::Stop);
-            Task::none()
+        if let Some(next) = self.next_queue_index(manual) {
+            self.queue_index = Some(next);
+            return self.start_current_queue_track();
         }
+        if self.settings.autoplay_radio {
+            if let Some(backend) = self.backend.clone() {
+                let seq = self.play_seq;
+                return self
+                    .recommend(backend, move |result| Message::AutoplayLoaded { seq, result });
+            }
+        }
+        if manual {
+            self.halt_playback();
+        } else {
+            // With crossfade on, the end of this track is still playing.
+            self.audio.send(AudioCommand::FinishQueue);
+        }
+        Task::none()
     }
 
     fn prev_track(&mut self) -> Task<Message> {
@@ -3193,10 +3559,7 @@ impl TunerApp {
             return Task::none();
         }
         let prev_idx = if self.shuffle_enabled && !self.shuffle_order.is_empty() {
-            let pos = self
-                .queue_index
-                .and_then(|qi| self.shuffle_order.iter().position(|&x| x == qi))
-                .unwrap_or(0);
+            let pos = self.shuffle_position().unwrap_or(0);
             if pos > 0 {
                 self.shuffle_order[pos - 1]
             } else {
@@ -3248,32 +3611,23 @@ impl TunerApp {
             {
                 continue;
             }
-            if let Some(bytes) = load_cached_cover(&self.paths, &url) {
-                self.covers
-                    .insert(url.clone(), iced_image::Handle::from_bytes(bytes.clone()));
-                if let Some(pal) = extract_cover_palette(&bytes) {
-                    self.cover_palettes.insert(url.clone(), pal);
-                    if self
-                        .current_track
-                        .as_ref()
-                        .and_then(|t| t.thumbnail_url.as_deref())
-                        == Some(url.as_str())
-                    {
-                        self.dynamic_palette = Some(pal);
-                    }
-                }
-                continue;
-            }
             self.cover_pending.insert(url.clone());
             let http = self.http.clone();
+            let paths = self.paths.clone();
             tasks.push(Task::perform(
                 async move {
+                    if let Some(bytes) = load_cached_cover(&paths, &url) {
+                        return (url, Some(bytes));
+                    }
                     let bytes = match http.get(&url).send().await {
                         Ok(resp) if resp.status().is_success() => {
                             resp.bytes().await.ok().map(|b| b.to_vec())
                         }
                         _ => None,
                     };
+                    if let Some(bytes) = &bytes {
+                        save_cached_cover(&paths, &url, bytes);
+                    }
                     (url, bytes)
                 },
                 |(url, bytes)| Message::CoverLoaded { url, bytes },
@@ -3282,11 +3636,6 @@ impl TunerApp {
         Task::batch(tasks)
     }
 
-    pub fn cache_summary_mb(&self) -> (f64, f64, f64) {
-        let (audio, covers, lyrics) = cache_usage_bytes(&self.paths);
-        let mb = 1024.0 * 1024.0;
-        (audio as f64 / mb, covers as f64 / mb, lyrics as f64 / mb)
-    }
 }
 
 fn collect_account_cover_urls(lib: &YtmAccountLibrary) -> Vec<String> {
@@ -3335,6 +3684,54 @@ fn collect_home_cover_urls(home: &HomeFeedData) -> Vec<String> {
         }
     }
     urls
+}
+
+/// Accounts for a track inserted into the queue at `queue_idx`, scheduling it at
+/// `order_at` in the shuffle order.
+fn shuffle_insert(order: &mut Vec<usize>, queue_idx: usize, order_at: usize) {
+    for idx in order.iter_mut().filter(|idx| **idx >= queue_idx) {
+        *idx += 1;
+    }
+    order.insert(order_at.min(order.len()), queue_idx);
+}
+
+/// Accounts for the track at `queue_idx` being removed from the queue.
+fn shuffle_remove(order: &mut Vec<usize>, queue_idx: usize) {
+    order.retain(|&idx| idx != queue_idx);
+    for idx in order.iter_mut().filter(|idx| **idx > queue_idx) {
+        *idx -= 1;
+    }
+}
+
+/// Looks for an exported cookies.txt in the usual places, falling back to a file
+/// dialog on Linux.
+fn find_cookies_file(data_dir: &std::path::Path) -> Option<(std::path::PathBuf, String)> {
+    let downloads = dirs::home_dir().unwrap_or_default().join("Downloads");
+    let candidates = [
+        data_dir.join("cookies.txt"),
+        std::path::PathBuf::from("cookies.txt"),
+        downloads.join("cookies.txt"),
+        downloads.join("music.youtube.com_cookies.txt"),
+    ];
+    for path in candidates {
+        if let Ok(content) = std::fs::read_to_string(&path) {
+            return Some((path, content));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let out = std::process::Command::new("zenity")
+            .args(["--file-selection", "--title=Select YouTube Music cookies.txt"])
+            .output()
+            .ok()
+            .filter(|out| out.status.success())?;
+        let path = std::path::PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+        let content = std::fs::read_to_string(&path).ok()?;
+        Some((path, content))
+    }
+    #[cfg(not(target_os = "linux"))]
+    None
 }
 
 fn adjust_index_after_move(curr: usize, from: usize, to: usize) -> usize {
@@ -3454,6 +3851,8 @@ fn check_for_updates_task(http: &reqwest::Client, manual: bool) -> Task<Message>
                 Ok(Some(crate::model::UpdateInfo {
                     version: clean_ver,
                     url,
+                    asset: crate::updater::installer_suffix()
+                        .and_then(|suffix| crate::updater::pick_asset(&json, suffix)),
                 }))
             } else {
                 Ok(None)
@@ -3650,31 +4049,73 @@ fn relaunch_installed_app() -> bool {
     false
 }
 
+fn mix_colors(from: Color, to: Color, k: f32) -> Color {
+    let mix = |a: f32, b: f32| a + (b - a) * k;
+    Color::from_rgb(mix(from.r, to.r), mix(from.g, to.g), mix(from.b, to.b))
+}
+
+fn color_distance(a: (Color, Color), b: (Color, Color)) -> f32 {
+    [(a.0, b.0), (a.1, b.1)]
+        .iter()
+        .map(|(a, b)| (a.r - b.r).abs() + (a.g - b.g).abs() + (a.b - b.b).abs())
+        .sum()
+}
+
 fn open_external_url(url: &str) -> bool {
+    // Release URLs come from the network; never hand the OS anything but a link.
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return false;
+    }
     #[cfg(target_os = "windows")]
-    {
-        return std::process::Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .spawn()
-            .is_ok();
-    }
-    #[cfg(target_os = "linux")]
-    {
-        return std::process::Command::new("xdg-open")
-            .arg(url)
-            .spawn()
-            .is_ok();
-    }
+    let mut cmd = {
+        // Unlike `cmd /C start`, this does not interpret `&` and friends.
+        let mut c = std::process::Command::new("rundll32");
+        c.args(["url.dll,FileProtocolHandler", url]);
+        c
+    };
     #[cfg(target_os = "macos")]
-    {
-        return std::process::Command::new("open")
-            .arg(url)
-            .spawn()
-            .is_ok();
+    let mut cmd = {
+        let mut c = std::process::Command::new("open");
+        c.arg(url);
+        c
+    };
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let mut cmd = {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(url);
+        c
+    };
+    match cmd.spawn() {
+        Ok(mut child) => {
+            // Reap the launcher so it does not linger as a zombie process.
+            std::thread::spawn(move || child.wait());
+            true
+        }
+        Err(_) => false,
     }
-    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
-    {
-        let _ = url;
-        false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shuffle_order_stays_a_permutation_across_edits() {
+        let mut order = vec![2, 0, 3, 1];
+        // "Play next" after the track at order position 1 (queue index 0).
+        shuffle_insert(&mut order, 1, 2);
+        assert_eq!(order, [3, 0, 1, 4, 2]);
+        shuffle_remove(&mut order, 0);
+        assert_eq!(order, [2, 0, 3, 1]);
+        for idx in &mut order {
+            *idx = adjust_index_after_move(*idx, 3, 0);
+        }
+        assert_eq!(order, [3, 1, 0, 2]);
+    }
+
+    #[test]
+    fn only_web_links_are_opened() {
+        assert!(!open_external_url("file:///etc/passwd"));
+        assert!(!open_external_url("--help"));
     }
 }

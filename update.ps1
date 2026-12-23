@@ -17,8 +17,16 @@ $RepoUrl = if ([string]::IsNullOrWhiteSpace($env:TUNER_REPO_URL)) {
 
 Write-ProgressMarker 5 "Preparing update workspace..."
 
+# True when switching versions in this checkout cannot lose work: no uncommitted
+# changes to tracked files (Cargo.lock is rewritten by builds, so it is ignored).
+function Test-CleanCheckout {
+    param([string]$Dir)
+    $Changes = git -C $Dir status --porcelain --untracked-files=no -- . ":(exclude)Cargo.lock"
+    return ($LASTEXITCODE -eq 0) -and [string]::IsNullOrWhiteSpace("$Changes")
+}
+
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-if ((Test-Path (Join-Path $ScriptDir ".git")) -and (Test-Path (Join-Path $ScriptDir "install.ps1"))) {
+if ((Test-Path (Join-Path $ScriptDir ".git")) -and (Test-Path (Join-Path $ScriptDir "install.ps1")) -and (Test-CleanCheckout $ScriptDir)) {
     $SrcDir = $ScriptDir
 } else {
     $SrcDir = Join-Path $env:LOCALAPPDATA "tuner\src"
@@ -45,12 +53,12 @@ if (-not [string]::IsNullOrWhiteSpace($Tag)) {
         git checkout -f "refs/tags/$Tag"
     } else {
         Write-ProgressMarker 35 "Pulling latest main..."
-        git checkout main
+        git checkout -f main
         git pull --ff-only origin main
     }
 } else {
     Write-ProgressMarker 35 "Pulling latest main..."
-    git checkout main
+    git checkout -f main
     git pull --ff-only origin main
 }
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

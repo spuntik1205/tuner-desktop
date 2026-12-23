@@ -2,6 +2,7 @@ use crate::model::{AppSettings, LibraryData, LyricsData};
 use anyhow::Result;
 use serde::{de::DeserializeOwned, Serialize};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -15,6 +16,7 @@ pub struct AppPaths {
     pub lyrics_dir: PathBuf,
     pub audio_cache_dir: PathBuf,
     pub ytm_cache_dir: PathBuf,
+    pub downloads_dir: PathBuf,
 }
 
 impl AppPaths {
@@ -23,9 +25,20 @@ impl AppPaths {
         let data_base = dirs::data_local_dir().unwrap_or_else(|| PathBuf::from("."));
         let cache_base = dirs::cache_dir().unwrap_or_else(|| PathBuf::from("."));
 
-        let config_dir = config_base.join("tuner");
-        let data_dir = data_base.join("tuner");
-        let cache_dir = cache_base.join("tuner");
+        Self::new(
+            config_base.join("tuner"),
+            data_base.join("tuner"),
+            cache_base.join("tuner"),
+        )
+    }
+
+    #[cfg(test)]
+    pub fn in_dir(dir: &Path) -> Self {
+        Self::new(dir.join("config"), dir.join("data"), dir.join("cache"))
+    }
+
+    fn new(config_dir: PathBuf, data_dir: PathBuf, cache_dir: PathBuf) -> Self {
+        let downloads_dir = data_dir.join("downloads");
         let covers_dir = cache_dir.join("covers");
         let lyrics_dir = cache_dir.join("lyrics");
         let audio_cache_dir = cache_dir.join("audio");
@@ -39,6 +52,7 @@ impl AppPaths {
             &lyrics_dir,
             &audio_cache_dir,
             &ytm_cache_dir,
+            &downloads_dir,
         ] {
             let _ = fs::create_dir_all(dir);
         }
@@ -51,6 +65,7 @@ impl AppPaths {
             lyrics_dir,
             audio_cache_dir,
             ytm_cache_dir,
+            downloads_dir,
         }
     }
 
@@ -60,6 +75,20 @@ impl AppPaths {
 
     pub fn library_file(&self) -> PathBuf {
         self.data_dir.join("library.json")
+    }
+
+    pub fn session_file(&self) -> PathBuf {
+        self.data_dir.join("session.json")
+    }
+
+    /// Last.fm scrobbles that still have to be sent.
+    pub fn scrobbles_file(&self) -> PathBuf {
+        self.data_dir.join("scrobbles.json")
+    }
+
+    pub fn lyrics_extras_path(&self, track_id: &str, lang: &str) -> PathBuf {
+        let safe = sanitize_id(track_id);
+        self.lyrics_dir.join(format!("{safe}.{}.extras.json", sanitize_id(lang)))
     }
 
     pub fn cover_path(&self, url: &str) -> PathBuf {
@@ -116,8 +145,7 @@ pub fn load_cached_cover(paths: &AppPaths, url: &str) -> Option<Vec<u8>> {
 }
 
 pub fn save_cached_cover(paths: &AppPaths, url: &str, bytes: &[u8]) {
-    let path = paths.cover_path(url);
-    let _ = fs::write(path, bytes);
+    let _ = write_atomic(&paths.cover_path(url), bytes);
 }
 
 pub fn prune_audio_cache(paths: &AppPaths, max_mb: u32) {
@@ -193,23 +221,44 @@ fn clear_dir(path: &Path) {
     }
 }
 
-fn read_json<T: DeserializeOwned>(path: &Path) -> Option<T> {
+/// Reads a JSON file. An unparsable file is set aside as `<name>.corrupt` so the
+/// next save cannot silently overwrite data that might be recoverable.
+pub fn read_json<T: DeserializeOwned>(path: &Path) -> Option<T> {
     let raw = fs::read_to_string(path).ok()?;
-    serde_json::from_str(&raw).ok()
+    match serde_json::from_str(&raw) {
+        Ok(value) => Some(value),
+        Err(e) => {
+            tracing::warn!("Could not parse {}: {e}", path.display());
+            let _ = fs::rename(path, path.with_extension("corrupt"));
+            None
+        }
+    }
 }
 
-fn write_json_atomic<T: Serialize>(path: &Path, data: &T) -> Result<()> {
+pub fn write_json_atomic<T: Serialize>(path: &Path, data: &T) -> Result<()> {
+    write_atomic(path, &serde_json::to_vec_pretty(data)?)
+}
+
+/// Writes through a temporary file so readers never see partial content. The
+/// file is readable only by the current user, since settings hold credentials.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
     let tmp = path.with_extension("tmp");
-    let json = serde_json::to_string_pretty(data)?;
-    fs::write(&tmp, json)?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(&tmp)?.write_all(bytes)?;
     fs::rename(&tmp, path)?;
     Ok(())
 }
 
-fn sanitize_id(input: &str) -> String {
+pub fn sanitize_id(input: &str) -> String {
     input
         .chars()
         .map(|c| {
@@ -229,4 +278,40 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
         hash = hash.wrapping_mul(0x100000001b3);
     }
     hash
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("tuner-test-{}-{name}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn json_round_trips_and_is_private() {
+        let dir = temp_dir("roundtrip");
+        let path = dir.join("settings.json");
+        write_json_atomic(&path, &vec![1, 2, 3]).unwrap();
+        assert_eq!(read_json::<Vec<i32>>(&path), Some(vec![1, 2, 3]));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn corrupt_json_is_kept_for_recovery() {
+        let dir = temp_dir("corrupt");
+        let path = dir.join("library.json");
+        fs::write(&path, "{ not json").unwrap();
+        assert_eq!(read_json::<Vec<i32>>(&path), None);
+        assert!(!path.exists());
+        assert_eq!(fs::read_to_string(dir.join("library.corrupt")).unwrap(), "{ not json");
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

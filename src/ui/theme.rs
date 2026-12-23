@@ -5,7 +5,7 @@ use iced::widget::overlay::menu;
 use iced::widget::{
     button, container, pick_list, progress_bar, scrollable, slider, svg, text_input,
 };
-use iced::{Background, Border, Color, Shadow, Theme, Vector};
+use iced::{gradient, Background, Border, Color, Degrees, Shadow, Theme, Vector};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Mutex, OnceLock};
 
@@ -29,6 +29,9 @@ pub struct TunerPalette {
     pub accent_fg: Color,
     #[allow(dead_code)]
     pub accent_soft: Color,
+    /// Tints of the gradient surfaces: the accent, or the album cover's colours.
+    pub glow: Color,
+    pub glow_secondary: Color,
     pub brand_mint: Color,
     pub danger: Color,
     #[allow(dead_code)]
@@ -83,6 +86,8 @@ impl TunerPalette {
             accent_secondary,
             accent_fg,
             accent_soft: Color { a: 0.16, ..accent },
+            glow: accent,
+            glow_secondary: accent_secondary,
             brand_mint,
             danger: Color::from_rgb8(239, 83, 96),
             success: Color::from_rgb8(62, 224, 152),
@@ -94,6 +99,12 @@ impl TunerPalette {
 
     pub fn with_font(mut self, font: Font) -> Self {
         self.font = font;
+        self
+    }
+
+    pub fn with_glow(mut self, (primary, secondary): (Color, Color)) -> Self {
+        self.glow = primary;
+        self.glow_secondary = secondary;
         self
     }
 
@@ -199,6 +210,60 @@ pub fn available_fonts(current_selection: &str) -> Vec<String> {
     list
 }
 
+/// The two dominant colours of an album cover, brightened enough to work as gradient
+/// tints. Covers without real colour give a neutral grey.
+pub fn cover_colors(bytes: &[u8]) -> Option<(Color, Color)> {
+    const BINS: usize = 24;
+    let img = image::load_from_memory(bytes).ok()?.thumbnail_exact(32, 32).to_rgb8();
+
+    // Hue histogram, weighted by how colourful each pixel is.
+    let mut bins = [(0.0f32, [0.0f32; 3]); BINS];
+    for px in img.pixels() {
+        let [r, g, b] = px.0.map(|c| f32::from(c) / 255.0);
+        let max = r.max(g).max(b);
+        let chroma = max - r.min(g).min(b);
+        if chroma < 0.08 {
+            continue;
+        }
+        let sextant = if max == r {
+            ((g - b) / chroma).rem_euclid(6.0)
+        } else if max == g {
+            (b - r) / chroma + 2.0
+        } else {
+            (r - g) / chroma + 4.0
+        };
+        let bin = &mut bins[(sextant / 6.0 * BINS as f32) as usize % BINS];
+        bin.0 += chroma;
+        for (sum, c) in bin.1.iter_mut().zip([r, g, b]) {
+            *sum += c * chroma;
+        }
+    }
+
+    let total: f32 = bins.iter().map(|b| b.0).sum();
+    if total < 0.02 * (img.width() * img.height()) as f32 {
+        return Some((Color::from_rgb(0.62, 0.62, 0.68), Color::from_rgb(0.36, 0.36, 0.42)));
+    }
+    let strongest = |allowed: &dyn Fn(usize) -> bool| {
+        (0..BINS).filter(|i| allowed(*i)).max_by(|a, b| bins[*a].0.total_cmp(&bins[*b].0))
+    };
+    let tint = |i: usize| {
+        let (weight, sum) = bins[i];
+        let peak = sum[0].max(sum[1]).max(sum[2]) / weight;
+        let [r, g, b] = sum.map(|c| c / weight / peak * peak.max(0.85));
+        Color::from_rgb(r, g, b)
+    };
+    let first = strongest(&|_| true)?;
+    let primary = tint(first);
+    let secondary = strongest(&|i| {
+        let apart = i.abs_diff(first);
+        apart.min(BINS - apart) >= 3
+    })
+    .filter(|i| bins[*i].0 >= bins[first].0 * 0.12)
+    .map(tint)
+    .unwrap_or_else(|| Color::from_rgb(primary.r * 0.6, primary.g * 0.6, primary.b * 0.6));
+    Some((primary, secondary))
+}
+
 pub fn contrast_on(bg: Color) -> Color {
     let lum = 0.2126 * bg.r + 0.7152 * bg.g + 0.0722 * bg.b;
     if lum > 0.50 {
@@ -208,77 +273,14 @@ pub fn contrast_on(bg: Color) -> Color {
     }
 }
 
-/// Extracts a primary and secondary vibrant accent color from encoded image bytes.
-pub fn extract_cover_palette(bytes: &[u8]) -> Option<(Color, Color)> {
-    let img = image::load_from_memory(bytes).ok()?;
-    let small = img.resize_exact(24, 24, image::imageops::FilterType::Triangle);
-    let rgb = small.to_rgb8();
-
-    let mut buckets: Vec<(f32, [f32; 3])> = Vec::with_capacity(24 * 24);
-    for px in rgb.pixels() {
-        let r = f32::from(px[0]) / 255.0;
-        let g = f32::from(px[1]) / 255.0;
-        let b = f32::from(px[2]) / 255.0;
-        let max = r.max(g).max(b);
-        let min = r.min(g).min(b);
-        let l = (max + min) * 0.5;
-        let d = max - min;
-        let sat = if d < 1e-4 {
-            0.0
-        } else {
-            d / (1.0 - (2.0 * l - 1.0).abs()).max(0.01)
-        };
-        if l < 0.14 || l > 0.88 {
-            continue;
-        }
-        let score = sat * 2.0 + (1.0 - (l - 0.50).abs() * 1.3);
-        buckets.push((score, [r, g, b]));
-    }
-
-    if buckets.is_empty() {
-        return None;
-    }
-
-    buckets.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-    let [r1, g1, b1] = buckets[0].1;
-    let primary = boost_vivid(r1, g1, b1);
-
-    let secondary = buckets
-        .iter()
-        .skip(1)
-        .find(|(_, c)| {
-            let dist = (c[0] - r1).abs() + (c[1] - g1).abs() + (c[2] - b1).abs();
-            dist > 0.42
-        })
-        .map(|(_, c)| boost_vivid(c[0], c[1], c[2]))
-        .unwrap_or_else(|| {
-            Color::from_rgb(
-                (primary.r * 0.72 + 0.14).min(1.0),
-                (primary.g * 0.80 + 0.12).min(1.0),
-                (primary.b * 0.90 + 0.22).min(1.0),
-            )
-        });
-
-    Some((primary, secondary))
-}
-
-fn boost_vivid(r: f32, g: f32, b: f32) -> Color {
-    let avg = (r + g + b) / 3.0;
-    let boost = 1.24;
-    let nr = (avg + (r - avg) * boost).clamp(0.16, 0.94);
-    let ng = (avg + (g - avg) * boost).clamp(0.16, 0.94);
-    let nb = (avg + (b - avg) * boost).clamp(0.16, 0.94);
-    Color::from_rgb(nr, ng, nb)
-}
-
 pub fn sheet_container(p: TunerPalette) -> impl Fn(&Theme) -> container::Style {
     move |_| {
         let pulse = p.reactive_energy * 0.14;
         let bg = if p.is_gradient() {
             Color::from_rgba(
-                0.05 + p.accent.r * (0.04 + pulse * 0.25),
-                0.05 + p.accent.g * (0.04 + pulse * 0.25),
-                0.07 + p.accent.b * (0.04 + pulse * 0.25),
+                0.05 + p.glow.r * (0.04 + pulse * 0.25),
+                0.05 + p.glow.g * (0.04 + pulse * 0.25),
+                0.07 + p.glow.b * (0.04 + pulse * 0.25),
                 0.56,
             )
         } else {
@@ -302,9 +304,9 @@ pub fn list_panel(p: TunerPalette, radius: f32) -> impl Fn(&Theme) -> container:
         let pulse = p.reactive_energy * 0.12;
         let bg = if p.is_gradient() {
             Color::from_rgba(
-                0.08 + p.accent.r * (0.05 + pulse * 0.3),
-                0.08 + p.accent.g * (0.05 + pulse * 0.3),
-                0.10 + p.accent.b * (0.05 + pulse * 0.3),
+                0.08 + p.glow.r * (0.05 + pulse * 0.3),
+                0.08 + p.glow.g * (0.05 + pulse * 0.3),
+                0.10 + p.glow.b * (0.05 + pulse * 0.3),
                 0.52,
             )
         } else {
@@ -323,14 +325,82 @@ pub fn list_panel(p: TunerPalette, radius: f32) -> impl Fn(&Theme) -> container:
     }
 }
 
+/// Background for surfaces floating above the app (toasts, the update prompt): a
+/// reactive gradient in gradient mode, `flat` otherwise. It stays opaque because
+/// arbitrary content sits behind it.
+fn floating_background(
+    p: TunerPalette,
+    from: Color,
+    to: Color,
+    strength: f32,
+    flat: Color,
+) -> Background {
+    if !p.is_gradient() {
+        return Background::Color(flat);
+    }
+    let tint = |c: Color, amount: f32| {
+        let amount = amount * strength;
+        Color::from_rgb(
+            0.06 + (c.r - 0.06) * amount,
+            0.06 + (c.g - 0.06) * amount,
+            0.08 + (c.b - 0.08) * amount,
+        )
+    };
+    let pulse = p.reactive_energy * 0.10;
+    gradient::Linear::new(Degrees(135.0))
+        .add_stop(0.0, tint(from, 0.34 + pulse))
+        .add_stop(0.55, tint(from, 0.13 + pulse * 0.5))
+        .add_stop(1.0, tint(to, 0.20 + pulse))
+        .into()
+}
+
+pub fn toast_container(p: TunerPalette, error: bool) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        text_color: Some(p.text_primary),
+        background: Some(if error {
+            // Stronger than the accent tint, so errors stand out even when the
+            // accent itself is red.
+            let red = Color::from_rgb8(255, 40, 70);
+            floating_background(p, red, red, 1.9, Color::from_rgb8(96, 20, 32))
+        } else {
+            let flat = Color::from_rgb8(28, 28, 36);
+            floating_background(p, p.glow, p.glow_secondary, 1.0, flat)
+        }),
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: 12.0.into(),
+        },
+        ..Default::default()
+    }
+}
+
+/// `elevated_panel` with the floating gradient applied in gradient mode.
+pub fn prompt_panel(p: TunerPalette, radius: f32) -> impl Fn(&Theme) -> container::Style {
+    let base = elevated_panel(p, radius);
+    move |theme| {
+        let mut style = base(theme);
+        if p.is_gradient() {
+            style.background = Some(floating_background(
+                p,
+                p.glow,
+                p.glow_secondary,
+                1.0,
+                p.bg_elevated,
+            ));
+        }
+        style
+    }
+}
+
 pub fn drawer_container(p: TunerPalette) -> impl Fn(&Theme) -> container::Style {
     move |_| {
         let pulse = p.reactive_energy * 0.16;
         let bg = if p.is_gradient() {
             Color::from_rgba(
-                0.06 + p.accent.r * (0.05 + pulse * 0.3),
-                0.06 + p.accent.g * (0.05 + pulse * 0.3),
-                0.08 + p.accent.b * (0.05 + pulse * 0.3),
+                0.06 + p.glow.r * (0.05 + pulse * 0.3),
+                0.06 + p.glow.g * (0.05 + pulse * 0.3),
+                0.08 + p.glow.b * (0.05 + pulse * 0.3),
                 0.62,
             )
         } else {
@@ -353,9 +423,9 @@ pub fn surface_panel(p: TunerPalette, radius: f32) -> impl Fn(&Theme) -> contain
     move |_| {
         let bg = if p.is_gradient() {
             Color::from_rgba(
-                0.09 + p.accent.r * 0.04,
-                0.09 + p.accent.g * 0.04,
-                0.12 + p.accent.b * 0.04,
+                0.09 + p.glow.r * 0.04,
+                0.09 + p.glow.g * 0.04,
+                0.12 + p.glow.b * 0.04,
                 0.56,
             )
         } else {
@@ -826,4 +896,38 @@ pub fn dark_pick_list_menu(p: TunerPalette) -> impl Fn(&Theme) -> menu::Style {
 
 pub fn svg_tint(color: Color) -> impl Fn(&Theme, svg::Status) -> svg::Style {
     move |_, _| svg::Style { color: Some(color) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn png(pixel: impl Fn(u32, u32) -> [u8; 3]) -> Vec<u8> {
+        let img = image::RgbImage::from_fn(64, 64, |x, y| image::Rgb(pixel(x, y)));
+        let mut out = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+        out.into_inner()
+    }
+
+    #[test]
+    fn cover_colors_follow_the_dominant_hues() {
+        // Mostly dark blue, a smaller orange area and a white border.
+        let (primary, secondary) = cover_colors(&png(|x, y| match (x, y) {
+            (0..4, _) => [255, 255, 255],
+            (_, 0..44) => [10, 30, 110],
+            _ => [230, 120, 20],
+        }))
+        .unwrap();
+        assert!(primary.b > 0.8 && primary.b > primary.r * 2.0, "{primary:?}");
+        assert!(secondary.r > 0.8 && secondary.r > secondary.b * 2.0, "{secondary:?}");
+    }
+
+    #[test]
+    fn covers_without_colour_give_a_neutral_grey() {
+        for shade in [0, 128, 255] {
+            let (c, _) = cover_colors(&png(|_, _| [shade; 3])).unwrap();
+            assert!((c.r - c.b).abs() < 0.1, "{c:?}");
+        }
+        assert!(cover_colors(b"not an image").is_none());
+    }
 }

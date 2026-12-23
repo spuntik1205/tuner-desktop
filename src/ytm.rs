@@ -15,6 +15,7 @@ use innertube_rs::models::music::{
 };
 use innertube_rs::models::video::PlayerResponse;
 use innertube_rs::{DeviceAndUserCode, Innertube, OAuth2ClientID, OAuth2Tokens, SessionOptions};
+use rand::seq::IndexedRandom;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -62,35 +63,28 @@ impl YtmBackend {
         })
     }
 
-    pub async fn set_cookie(&self, cookie: String) -> Result<()> {
-        let country = self.clients.read().await.country.clone();
-        let oauth = if cookie.trim().is_empty() {
-            self.clients.read().await.oauth_tokens.clone()
-        } else {
-            None
+    /// Switches the session to these credentials (both empty means signed out).
+    /// A cookie takes precedence over OAuth tokens. Does nothing if unchanged.
+    pub async fn set_credentials(
+        &self,
+        cookie: String,
+        oauth: Option<OAuth2Tokens>,
+    ) -> Result<()> {
+        let oauth = if cookie.trim().is_empty() { oauth } else { None };
+        let country = {
+            let guard = self.clients.read().await;
+            let same_oauth = serde_json::to_value(&guard.oauth_tokens).ok()
+                == serde_json::to_value(&oauth).ok();
+            if guard.it.is_some() && guard.cookie == cookie && same_oauth {
+                return Ok(());
+            }
+            guard.country.clone()
         };
         let it = build_innertube(&cookie, oauth.as_ref(), Some(country.as_str())).await?;
         let mut guard = self.clients.write().await;
         guard.it = Some(it);
         guard.cookie = cookie;
-        if !guard.cookie.trim().is_empty() {
-            guard.oauth_tokens = None;
-        }
-        Ok(())
-    }
-
-    pub async fn set_oauth_tokens(&self, tokens: Option<OAuth2Tokens>) -> Result<()> {
-        let country = self.clients.read().await.country.clone();
-        let cookie = if tokens.is_some() {
-            String::new()
-        } else {
-            self.clients.read().await.cookie.clone()
-        };
-        let it = build_innertube(&cookie, tokens.as_ref(), Some(country.as_str())).await?;
-        let mut guard = self.clients.write().await;
-        guard.it = Some(it);
-        guard.oauth_tokens = tokens;
-        guard.cookie = cookie;
+        guard.oauth_tokens = oauth;
         Ok(())
     }
 
@@ -153,6 +147,9 @@ impl YtmBackend {
             .post_innertube_client("YTMUSIC", endpoint, payload)
             .await
             .map_err(|e| anyhow!("YTMUSIC {endpoint} failed: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(anyhow!("YTMUSIC {endpoint} returned HTTP {}", resp.status()));
+        }
         let val: Value = resp
             .json()
             .await
@@ -167,7 +164,7 @@ impl YtmBackend {
         }
         let it = self.ensure_innertube().await?;
 
-        let home_fut = async { it.music().get_home().await.ok() };
+        let home_fut = async { it.music().get_home().await };
         let explore_fut = self.post_ytmusic("/browse", json!({ "browseId": "FEmusic_explore" }));
         let charts_fut = self.post_ytmusic(
             "/browse",
@@ -184,8 +181,14 @@ impl YtmBackend {
         let (home_feed, explore_res, charts_res, genres_res) =
             tokio::join!(home_fut, explore_fut, charts_fut, genres_fut);
 
+        if let (Err(e), Err(_), Err(_), Err(_)) =
+            (&home_feed, &explore_res, &charts_res, &genres_res)
+        {
+            return Err(anyhow!("{e}"));
+        }
+
         let mut shelves = Vec::new();
-        if let Some(feed) = home_feed {
+        if let Ok(feed) = home_feed {
             for shelf in feed.shelves {
                 let items: Vec<ShelfItem> = shelf
                     .items
@@ -285,17 +288,19 @@ impl YtmBackend {
                     category,
                     ..Default::default()
                 };
+                let responses = match (feat_res, comm_res) {
+                    (Err(e), Err(_)) => return Err(e),
+                    (a, b) => [a, b],
+                };
                 let mut seen_ids = HashSet::new();
-                for raw_res in [feat_res, comm_res] {
-                    if let Ok(raw) = raw_res {
-                        let parsed = parse_search_json(&query, category, &raw);
-                        if data.corrected_query.is_none() {
-                            data.corrected_query = parsed.corrected_query;
-                        }
-                        for p in parsed.playlists {
-                            if seen_ids.insert(p.id.clone()) {
-                                data.playlists.push(p);
-                            }
+                for raw in responses.into_iter().flatten() {
+                    let parsed = parse_search_json(&query, category, &raw);
+                    if data.corrected_query.is_none() {
+                        data.corrected_query = parsed.corrected_query;
+                    }
+                    for p in parsed.playlists {
+                        if seen_ids.insert(p.id.clone()) {
+                            data.playlists.push(p);
                         }
                     }
                 }
@@ -529,21 +534,100 @@ impl YtmBackend {
         Ok(page.tracks.into_iter().map(map_it_track).collect())
     }
 
+    /// Asks YouTube Music what to play after a queue has finished, based on all of it
+    /// instead of its last track: the playlist's (or album's) own radio, or else the
+    /// radios of several tracks picked from `seeds`. Tracks in `exclude` are left out.
+    pub async fn get_recommendations(
+        &self,
+        playlist_id: Option<&str>,
+        seeds: &[String],
+        exclude: &HashSet<String>,
+    ) -> Result<Vec<Track>> {
+        if let Some(radio_id) = playlist_id.and_then(playlist_radio_id) {
+            match self.get_playlist_radio(&radio_id).await {
+                Ok(tracks) => {
+                    let tracks = interleave_tracks(vec![tracks], exclude);
+                    if !tracks.is_empty() {
+                        return Ok(tracks);
+                    }
+                }
+                Err(e) => tracing::warn!("Playlist radio failed, using track radios: {e}"),
+            }
+        }
+        let picked: Vec<&String> = seeds.choose_multiple(&mut rand::rng(), RADIO_SEEDS).collect();
+        let radios = picked.iter().map(|id| self.get_radio_tracks(id));
+        let mut lists = Vec::new();
+        let mut last_err = None;
+        for result in futures::future::join_all(radios).await {
+            match result {
+                Ok(tracks) => lists.push(tracks),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        match last_err {
+            Some(e) if lists.is_empty() => Err(e),
+            _ => {
+                let mut tracks = interleave_tracks(lists, exclude);
+                tracks.truncate(50);
+                Ok(tracks)
+            }
+        }
+    }
+
+    async fn get_playlist_radio(&self, radio_id: &str) -> Result<Vec<Track>> {
+        let raw = self.fetch_radio(radio_id).await?;
+        if is_generic_radio(&raw) {
+            return Err(anyhow!("YouTube Music has no radio for {radio_id}"));
+        }
+        parse_radio(&raw, radio_id)
+    }
+
     pub async fn get_artist_radio(&self, radio_id: &str) -> Result<Vec<Track>> {
-        let raw = self
-            .post_ytmusic(
-                "/next",
-                json!({
-                    "enablePersistentPlaylistPanel": true,
-                    "isAudioOnly": true,
-                    "playlistId": radio_id,
-                    "tunerSettingValue": "AUTOMIX_SETTING_NORMAL",
-                }),
-            )
-            .await?;
-        let page = parse_music_watch_response(&raw, true)
-            .map_err(|e| anyhow!("Failed to parse artist radio {radio_id}: {e}"))?;
-        Ok(page.tracks.into_iter().map(map_it_track).collect())
+        parse_radio(&self.fetch_radio(radio_id).await?, radio_id)
+    }
+
+    async fn fetch_radio(&self, radio_id: &str) -> Result<Value> {
+        self.post_ytmusic(
+            "/next",
+            json!({
+                "enablePersistentPlaylistPanel": true,
+                "isAudioOnly": true,
+                "playlistId": radio_id,
+                "tunerSettingValue": "AUTOMIX_SETTING_NORMAL",
+            }),
+        )
+        .await
+    }
+
+    /// Likes a track in the account, or takes the like back.
+    pub async fn rate_track(&self, video_id: &str, liked: bool) -> Result<()> {
+        let endpoint = if liked { "/like/like" } else { "/like/removelike" };
+        self.post_ytmusic(endpoint, json!({ "target": { "videoId": video_id } }))
+            .await
+            .map(|_| ())
+    }
+
+    /// ID and title of the playlists the account can add this track to.
+    pub async fn own_playlists(&self, video_id: &str) -> Result<Vec<(String, String)>> {
+        let payload = json!({ "videoIds": [video_id], "excludeWatchLater": true });
+        let raw = self.post_ytmusic("/playlist/get_add_to_playlist", payload).await?;
+        let mut playlists = Vec::new();
+        collect_playlist_options(&raw, &mut playlists);
+        Ok(playlists)
+    }
+
+    pub async fn add_to_playlist(&self, playlist_id: &str, video_id: &str) -> Result<()> {
+        let id = playlist_id.strip_prefix("VL").unwrap_or(playlist_id);
+        let payload = json!({
+            "playlistId": id,
+            "actions": [{ "action": "ACTION_ADD_VIDEO", "addedVideoId": video_id }]
+        });
+        let raw = self.post_ytmusic("/browse/edit_playlist", payload).await?;
+        match raw.get("status").and_then(Value::as_str) {
+            Some("STATUS_SUCCEEDED") => Ok(()),
+            // Also the answer if the track is in the playlist already.
+            _ => Err(anyhow!("YouTube Music refused; the song may already be in it")),
+        }
     }
 
     pub async fn get_ytm_lyrics(&self, track: &Track) -> Option<LyricsData> {
@@ -674,6 +758,8 @@ impl YtmBackend {
             }
         }
 
+        // The player session may have gone stale; build a new one next time.
+        self.clients.write().await.player_it = None;
         Err(last_err.unwrap_or_else(|| anyhow!("No playable stream found for {video_id}")))
     }
 }
@@ -1638,6 +1724,83 @@ fn map_it_track(t: MusicTrackItem) -> Track {
     }
 }
 
+fn parse_radio(raw: &Value, radio_id: &str) -> Result<Vec<Track>> {
+    let page = parse_music_watch_response(raw, true)
+        .map_err(|e| anyhow!("Failed to parse radio {radio_id}: {e}"))?;
+    Ok(page.tracks.into_iter().map(map_it_track).collect())
+}
+
+/// For playlists it cannot see (deleted, or private to another account), YouTube Music
+/// answers with current hits instead of an error. Only the queue's title gives that
+/// away: "Your Queue" rather than "<playlist> Mix".
+fn is_generic_radio(raw: &Value) -> bool {
+    fn header(val: &Value) -> Option<&Value> {
+        match val {
+            Value::Object(map) => map
+                .get("musicQueueHeaderRenderer")
+                .or_else(|| map.values().find_map(header)),
+            Value::Array(items) => items.iter().find_map(header),
+            _ => None,
+        }
+    }
+    header(raw)
+        .and_then(|h| h.pointer("/subtitle/runs/0/text"))
+        .and_then(Value::as_str)
+        .is_some_and(|title| title == "Your Queue")
+}
+
+/// Finds each playlist once, in the order the account lists them.
+fn collect_playlist_options(raw: &Value, out: &mut Vec<(String, String)>) {
+    match raw {
+        Value::Object(map) => {
+            if let Some(option) = map.get("playlistAddToOptionRenderer") {
+                let id = option.get("playlistId").and_then(Value::as_str);
+                let title = option.get("title").and_then(|t| {
+                    t.pointer("/runs/0/text").or_else(|| t.get("simpleText"))?.as_str()
+                });
+                if let (Some(id), Some(title)) = (id, title) {
+                    if !out.iter().any(|(known, _)| known == id) {
+                        out.push((id.to_string(), title.to_string()));
+                    }
+                }
+            }
+            map.values().for_each(|v| collect_playlist_options(v, out));
+        }
+        Value::Array(items) => items.iter().for_each(|v| collect_playlist_options(v, out)),
+        _ => {}
+    }
+}
+
+/// How many tracks of a queue to base recommendations on when it has no playlist.
+const RADIO_SEEDS: usize = 5;
+
+/// ID of the radio YouTube Music offers for a whole playlist or album.
+fn playlist_radio_id(playlist_id: &str) -> Option<String> {
+    let id = playlist_id.strip_prefix("VL").unwrap_or(playlist_id);
+    // "Liked Music" and "Episodes for later" are lists private to the account.
+    if id.is_empty() || matches!(id, "LM" | "SE") {
+        return None;
+    }
+    Some(format!("RDAMPL{id}"))
+}
+
+/// Takes one track from each list in turn, skipping repeats and `exclude`.
+fn interleave_tracks(lists: Vec<Vec<Track>>, exclude: &HashSet<String>) -> Vec<Track> {
+    let mut seen = exclude.clone();
+    let mut out = Vec::new();
+    let mut lists: Vec<_> = lists.into_iter().map(Vec::into_iter).collect();
+    while !lists.is_empty() {
+        lists.retain_mut(|list| match list.find(|t| seen.insert(t.id.clone())) {
+            Some(track) => {
+                out.push(track);
+                true
+            }
+            None => false,
+        });
+    }
+    out
+}
+
 fn map_it_album(a: MusicAlbumItem) -> AlbumSummary {
     let mut artists: Vec<ArtistRef> = a
         .artists
@@ -1688,27 +1851,44 @@ pub fn parse_ytm_cookie_input(raw: &str) -> Result<String> {
     }
 
     // Netscape cookies.txt format: domain \t flag \t path \t secure \t exp \t name \t value
-    let mut netscape_pairs = Vec::new();
+    // Exporters mark HttpOnly cookies (SID, HSID, ...) with a `#HttpOnly_` domain
+    // prefix; those lines are not comments. Google sets same-named cookies on
+    // google.com, so youtube.com values win.
+    let mut netscape_pairs: Vec<(&str, &str, bool)> = Vec::new();
     for line in trimmed.lines() {
         let l = line.trim();
+        let l = l.strip_prefix("#HttpOnly_").unwrap_or(l);
         if l.is_empty() || l.starts_with('#') {
             continue;
         }
         let cols: Vec<&str> = l.split('\t').collect();
-        if cols.len() >= 7 {
-            let domain = cols[0].to_ascii_lowercase();
-            if domain.contains("youtube.com") || domain.contains("google.com") {
-                let name = cols[5].trim();
-                let val = cols[6].trim();
-                if !name.is_empty() {
-                    netscape_pairs.push(format!("{name}={val}"));
-                }
-            }
+        if cols.len() < 7 {
+            continue;
+        }
+        let domain = cols[0].trim_start_matches('.').to_ascii_lowercase();
+        let in_domain = |root: &str| {
+            domain
+                .strip_suffix(root)
+                .is_some_and(|sub| sub.is_empty() || sub.ends_with('.'))
+        };
+        let is_youtube = in_domain("youtube.com");
+        let (name, val) = (cols[5].trim(), cols[6].trim());
+        if name.is_empty() || !(is_youtube || in_domain("google.com")) {
+            continue;
+        }
+        match netscape_pairs.iter_mut().find(|(n, _, _)| *n == name) {
+            Some(existing) if is_youtube || !existing.2 => *existing = (name, val, is_youtube),
+            Some(_) => {}
+            None => netscape_pairs.push((name, val, is_youtube)),
         }
     }
 
     let normalized = if !netscape_pairs.is_empty() {
-        netscape_pairs.join("; ")
+        netscape_pairs
+            .iter()
+            .map(|(name, val, _)| format!("{name}={val}"))
+            .collect::<Vec<_>>()
+            .join("; ")
     } else {
         let stripped = trimmed
             .strip_prefix("Cookie:")
@@ -1741,6 +1921,104 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn track(id: &str) -> Track {
+        Track {
+            id: id.into(),
+            title: id.into(),
+            artists: Vec::new(),
+            album: None,
+            duration_secs: None,
+            thumbnail_url: None,
+            is_explicit: false,
+            is_video: false,
+        }
+    }
+
+    #[test]
+    fn recommendations_mix_radios_without_repeats() {
+        let list = |ids: &str| ids.split(' ').map(track).collect::<Vec<_>>();
+        let exclude = HashSet::from(["b".to_string()]);
+        let mixed = interleave_tracks(vec![list("a b c d"), list("x"), list("a y")], &exclude);
+        let ids: Vec<&str> = mixed.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, ["a", "x", "y", "c", "d"]);
+    }
+
+    #[test]
+    fn generic_radios_are_recognised_by_their_title() {
+        let raw = |title: &str| {
+            json!({ "contents": [{ "x": { "musicQueueHeaderRenderer": {
+                "subtitle": { "runs": [{ "text": title }] }
+            }}}]})
+        };
+        assert!(is_generic_radio(&raw("Your Queue")));
+        assert!(!is_generic_radio(&raw("Eurodance 90s Mix")));
+        assert!(!is_generic_radio(&json!({})));
+    }
+
+    #[tokio::test]
+    #[ignore = "downloads a song from YouTube"]
+    async fn downloads_a_whole_song() {
+        let dir = std::env::temp_dir().join(format!("tuner-song-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let backend = YtmBackend::new(dir.clone(), String::new(), None).await.unwrap();
+        let stream = backend.resolve_stream("dQw4w9WgXcQ", AudioQuality::BestOpus).await.unwrap();
+        let path = dir.join("song.webm");
+        crate::audio::download_stream(&stream, &path).await.unwrap();
+        let data = std::fs::read(&path).unwrap();
+        println!("{} bytes of {}", data.len(), stream.codec_label);
+        assert_eq!(data.len() as u64, stream.content_length);
+        assert_eq!(&data[..4], b"\x1aE\xdf\xa3", "not a WebM file");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn own_playlists_are_listed_once() {
+        let option = |id: &str, title: &str| {
+            json!({ "playlistAddToOptionRenderer": {
+                "playlistId": id, "title": { "runs": [{ "text": title }] }
+            }})
+        };
+        let raw = json!({ "a": [option("PL1", "One"), option("PL2", "Two")], "b": option("PL1", "One") });
+        let mut found = Vec::new();
+        collect_playlist_options(&raw, &mut found);
+        assert_eq!(found, [("PL1".into(), "One".into()), ("PL2".into(), "Two".into())]);
+    }
+
+    #[test]
+    fn private_lists_have_no_radio() {
+        assert_eq!(playlist_radio_id("VLPL1").as_deref(), Some("RDAMPLPL1"));
+        assert_eq!(playlist_radio_id("LM"), None);
+        assert_eq!(playlist_radio_id("VLSE"), None);
+    }
+
+    #[tokio::test]
+    #[ignore = "talks to YouTube Music"]
+    async fn recommends_from_playlists_and_from_mixed_queues() {
+        let dir = std::env::temp_dir().join(format!("tuner-ytm-test-{}", std::process::id()));
+        let backend = YtmBackend::new(dir.clone(), String::new(), None).await.unwrap();
+        let playlist = backend
+            .get_playlist("PLvZVm5v9C-k_oUkgi2d8I2y3nTL7jrZBx")
+            .await
+            .unwrap();
+        let ids: Vec<String> = playlist.tracks.iter().map(|t| t.id.clone()).collect();
+        let exclude: HashSet<String> = ids.iter().cloned().collect();
+        assert!(backend.get_playlist_radio("RDAMPLPLdoesnotexist").await.is_err());
+        for (name, id, seeds) in [
+            ("playlist", Some(playlist.id.as_str()), &ids[..]),
+            ("seeds only", None, &ids[..]),
+            ("bad playlist falls back", Some("PLdoesnotexist"), &ids[..]),
+        ] {
+            let tracks = backend.get_recommendations(id, seeds, &exclude).await.unwrap();
+            println!("{name}: {}", tracks.len());
+            for t in tracks.iter().take(8) {
+                println!("   {} - {}", t.title, t.artist_line());
+            }
+            assert!(tracks.len() >= 10, "{name}: only {}", tracks.len());
+            assert!(tracks.iter().all(|t| !exclude.contains(&t.id)));
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn parses_header_and_netscape_cookies() {
         let hdr = "Cookie: SID=abc; SAPISID=xyz; HSID=123";
@@ -1756,6 +2034,18 @@ mod tests {
         assert_eq!(out2, "SAPISID=val123; __Secure-3PAPISID=val456");
 
         assert!(parse_ytm_cookie_input("PREF=tz=Europe.Berlin").is_err());
+    }
+
+    #[test]
+    fn netscape_import_keeps_http_only_and_prefers_youtube_cookies() {
+        let raw = "\
+# Netscape HTTP Cookie File
+#HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t1800000000\tSID\tyt
+.google.com\tTRUE\t/\tTRUE\t1800000000\tSID\tgoogle
+.google.com\tTRUE\t/\tTRUE\t1800000000\tSAPISID\tgoogle
+.youtube.com\tTRUE\t/\tTRUE\t1800000000\tSAPISID\tyt
+.notyoutube.com\tTRUE\t/\tTRUE\t1800000000\tHSID\tevil";
+        assert_eq!(parse_ytm_cookie_input(raw).unwrap(), "SID=yt; SAPISID=yt");
     }
 
     #[test]

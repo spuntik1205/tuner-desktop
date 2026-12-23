@@ -32,8 +32,16 @@ progress() {
 
 progress 5 "Preparing update workspace..."
 
+# True when switching versions in checkout $1 cannot lose work: no uncommitted
+# changes to tracked files (Cargo.lock is rewritten by builds, so it is ignored).
+is_clean_checkout() {
+    local changes
+    changes="$(git -C "$1" status --porcelain --untracked-files=no -- . ':(exclude)Cargo.lock')" || return 1
+    [[ -z "$changes" ]]
+}
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-if [[ -d "${SCRIPT_DIR}/.git" && -f "${SCRIPT_DIR}/install.sh" ]]; then
+if [[ -d "${SCRIPT_DIR}/.git" && -f "${SCRIPT_DIR}/install.sh" ]] && is_clean_checkout "$SCRIPT_DIR"; then
     SRC_DIR="$SCRIPT_DIR"
 else
     if [[ "$(uname -s)" == "Darwin" ]]; then
@@ -60,12 +68,12 @@ if [[ -n "$TARGET_TAG" ]]; then
         git checkout -f "refs/tags/${TARGET_TAG}"
     else
         progress 35 "Pulling latest main..."
-        git checkout main
+        git checkout -f main
         git pull --ff-only origin main
     fi
 else
     progress 35 "Pulling latest main..."
-    git checkout main
+    git checkout -f main
     git pull --ff-only origin main
 fi
 

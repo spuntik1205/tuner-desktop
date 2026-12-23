@@ -133,16 +133,14 @@ impl DiscordIpcClient {
         let text = payload.to_string();
         #[cfg(unix)]
         if let Some(stream) = self.stream.as_mut() {
-            if write_frame(stream, 1, &text).is_ok() {
-                let _ = read_frame(stream);
+            if write_frame(stream, 1, &text).is_ok() && reply_received(read_frame(stream)) {
                 return true;
             }
             self.disconnect();
         }
         #[cfg(windows)]
         if let Some(pipe) = self.pipe.as_mut() {
-            if write_frame(pipe, 1, &text).is_ok() {
-                let _ = read_frame(pipe);
+            if write_frame(pipe, 1, &text).is_ok() && reply_received(read_frame(pipe)) {
                 return true;
             }
             self.disconnect();
@@ -191,7 +189,7 @@ impl DiscordIpcClient {
             }
 
             let mut assets = json!({
-                "large_text": upd.album.unwrap_or_else(|| "Tuner".to_string())
+                "large_text": presence_text(upd.album.as_deref().unwrap_or("Tuner"))
             });
             if let Some(url) = upd.cover_url.filter(|u| !u.is_empty()) {
                 assets["large_image"] = json!(url);
@@ -209,8 +207,8 @@ impl DiscordIpcClient {
                     "pid": std::process::id(),
                     "activity": {
                         "type": 2,
-                        "details": upd.title.trim(),
-                        "state": state_line,
+                        "details": presence_text(&upd.title),
+                        "state": presence_text(&state_line),
                         "timestamps": timestamps,
                         "assets": assets
                     }
@@ -222,6 +220,32 @@ impl DiscordIpcClient {
         if !self.send_json(&payload) && self.ensure_connected(client_id) {
             let _ = self.send_json(&payload);
         }
+    }
+}
+
+/// Discord rejects the whole activity unless its texts are 2 to 128 characters.
+fn presence_text(raw: &str) -> String {
+    const MAX: usize = 128;
+    let trimmed = raw.trim();
+    let mut out: String = if trimmed.chars().count() > MAX {
+        trimmed.chars().take(MAX - 1).chain(['…']).collect()
+    } else {
+        trimmed.to_string()
+    };
+    while out.chars().count() < 2 {
+        out.push('\u{200b}');
+    }
+    out
+}
+
+/// A slow reply is fine; a closed connection means Discord quit or restarted.
+fn reply_received(result: std::io::Result<()>) -> bool {
+    match result {
+        Ok(()) => true,
+        Err(e) => matches!(
+            e.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        ),
     }
 }
 
@@ -250,4 +274,16 @@ fn read_frame<R: Read>(r: &mut R) -> std::io::Result<()> {
         r.read_exact(&mut buf)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn presence_text_fits_discord_limits() {
+        assert_eq!(presence_text(" Song "), "Song");
+        assert_eq!(presence_text("X").chars().count(), 2);
+        assert_eq!(presence_text(&"é".repeat(300)).chars().count(), 128);
+    }
 }

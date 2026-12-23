@@ -1,3 +1,5 @@
+mod extras;
+
 use crate::app::{AuthState, LibraryTab, Message, RightPanel, Route, ToastKind, ToggleKey, TunerApp};
 use crate::audio::PlaybackStatus;
 use crate::model::{
@@ -12,9 +14,9 @@ use crate::ui::icons;
 use crate::ui::theme::{
     accent_button, accent_progress_bar, card_button, chip_button,
     dark_pick_list, dark_pick_list_menu, dark_scrollable, drawer_container, elevated_panel, explicit_badge,
-    ghost_button, hero_glass_button, list_panel, notch_container, pill_badge,
+    ghost_button, hero_glass_button, list_panel, notch_container, pill_badge, prompt_panel,
     player_bar_container, rail_button, search_input, sheet_container, solid_pill_button,
-    surface_panel, track_row_button, track_slider, TunerPalette,
+    surface_panel, toast_container, track_row_button, track_slider, TunerPalette,
 };
 use iced::font::{Font, Weight};
 use iced::widget::mouse_area;
@@ -47,19 +49,7 @@ pub fn root_layout<'a>(app: &'a TunerApp, p: TunerPalette) -> Element<'a, Messag
             .align_y(Alignment::Center)
             .padding([10, 18]),
         )
-        .style(move |_| container::Style {
-            text_color: Some(p.text_primary),
-            background: Some(Background::Color(match toast.kind {
-                ToastKind::Info => Color::from_rgb8(28, 28, 36),
-                ToastKind::Error => Color::from_rgb8(96, 20, 32),
-            })),
-            border: Border {
-                color: Color::TRANSPARENT,
-                width: 0.0,
-                radius: 12.0.into(),
-            },
-            ..Default::default()
-        });
+        .style(toast_container(p, matches!(toast.kind, ToastKind::Error)));
 
         Some(
             container(badge)
@@ -77,8 +67,12 @@ pub fn root_layout<'a>(app: &'a TunerApp, p: TunerPalette) -> Element<'a, Messag
         )
     };
 
-    if app.auth_state != AuthState::Authenticated {
-        let auth = auth_gate_view(app, p);
+    if app.settings.show_welcome || app.auth_state != AuthState::Authenticated {
+        let auth = if app.settings.show_welcome {
+            extras::welcome_view(app, p)
+        } else {
+            auth_gate_view(app, p)
+        };
         return if let Some(overlay) = build_toast() {
             stack![auth, overlay]
                 .width(Length::Fill)
@@ -318,6 +312,24 @@ fn auth_gate_view<'a>(app: &'a TunerApp, p: TunerPalette) -> Element<'a, Message
 
     form = form.push(primary_row);
 
+    if !app.downloads.tracks.is_empty() {
+        form = form.push(
+            button(
+                row![
+                    icons::icon(icons::DOWNLOAD, 14.0, p.text_primary),
+                    text(format!("Play my {} downloads without signing in", app.downloads.tracks.len()))
+                        .font(p.font)
+                        .size(13),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .on_press(crate::app::FeatureMsg::ListenOffline.into())
+            .padding([10, 16])
+            .style(hero_glass_button(p, false, 999.0)),
+        );
+    }
+
     if app.advanced_auth_open {
         let device_block: Element<'a, Message> =
             if let Some((user_code, verify_url)) = &app.device_oauth_code {
@@ -431,7 +443,13 @@ fn auth_gate_view<'a>(app: &'a TunerApp, p: TunerPalette) -> Element<'a, Message
         .width(Length::Fill)
         .padding(24)
         .style(list_panel(p, 16.0));
+    gate_frame(panel.into(), p)
+}
 
+/// Centers a panel in an otherwise empty window.
+fn gate_frame<'a>(panel: Element<'a, Message>, p: TunerPalette) -> Element<'a, Message> {
+    #[cfg(not(target_os = "linux"))]
+    let _ = p;
     #[cfg(target_os = "linux")]
     {
         let top_bar = mouse_area(
@@ -912,17 +930,11 @@ fn home_view<'a>(app: &'a TunerApp, p: TunerPalette) -> Element<'a, Message> {
     }
 
     if !app.library.history.is_empty() {
-        let recent_tracks: Vec<Track> = app
-            .library
-            .history
-            .iter()
-            .take(8)
-            .map(|h| h.track.clone())
-            .collect();
+        let recent = || app.library.history.iter().take(8).map(|h| &h.track);
         content = content.push(section_heading("Recently Played", p));
         let mut cards = row![].spacing(12);
-        for (idx, tr) in recent_tracks.iter().enumerate() {
-            cards = cards.push(track_card(app, p, tr, recent_tracks.clone(), idx));
+        for (idx, tr) in recent().enumerate() {
+            cards = cards.push(track_card(app, p, tr, move || recent().cloned().collect(), idx));
         }
         content = content.push(horizontal_cards(cards, p));
     }
@@ -934,20 +946,19 @@ fn home_view<'a>(app: &'a TunerApp, p: TunerPalette) -> Element<'a, Message> {
                 content = content.push(text(sub).font(p.font).size(12).color(p.text_muted));
             }
         }
-        let shelf_tracks: Vec<Track> = shelf
-            .items
-            .iter()
-            .filter_map(|it| match it {
+        let shelf_tracks = || {
+            let tracks = shelf.items.iter().filter_map(|it| match it {
                 ShelfItem::Track(t) => Some(t.clone()),
                 _ => None,
-            })
-            .collect();
+            });
+            tracks.collect()
+        };
         let mut cards = row![].spacing(12);
         let mut track_idx = 0usize;
         for item in shelf.items.iter().take(16) {
             match item {
                 ShelfItem::Track(t) => {
-                    cards = cards.push(track_card(app, p, t, shelf_tracks.clone(), track_idx));
+                    cards = cards.push(track_card(app, p, t, shelf_tracks, track_idx));
                     track_idx += 1;
                 }
                 ShelfItem::Album(a) => cards = cards.push(album_card(app, p, a)),
@@ -963,10 +974,10 @@ fn home_view<'a>(app: &'a TunerApp, p: TunerPalette) -> Element<'a, Message> {
             &format!("Top Charts ({})", app.settings.chart_country),
             p,
         ));
-        let tracks: Vec<Track> = app.home_data.chart_tracks.iter().take(12).cloned().collect();
+        let tracks = || app.home_data.chart_tracks.iter().take(12).cloned().collect();
         let mut list = column![].spacing(4);
-        for (i, t) in tracks.iter().enumerate() {
-            list = list.push(track_row(app, p, t, Some(i + 1), tracks.clone(), i));
+        for (i, t) in app.home_data.chart_tracks.iter().take(12).enumerate() {
+            list = list.push(track_row(app, p, t, Some(i + 1), tracks, i));
         }
         content = content.push(container(list).padding(10).style(list_panel(p, 14.0)));
     }
@@ -1189,6 +1200,7 @@ fn library_view<'a>(app: &'a TunerApp, p: TunerPalette) -> Element<'a, Message> 
         (LibraryTab::Albums, format!("Albums ({})", app.library.saved_albums.len())),
         (LibraryTab::Artists, format!("Artists ({})", app.library.saved_artists.len())),
         (LibraryTab::History, format!("History ({})", app.library.history.len())),
+        (LibraryTab::Downloads, format!("Downloads ({})", app.downloads.tracks.len())),
         (LibraryTab::Stats, "Listening Stats".to_string()),
         (LibraryTab::Account, "YTM Account".to_string()),
     ];
@@ -1254,13 +1266,14 @@ fn library_view<'a>(app: &'a TunerApp, p: TunerPalette) -> Element<'a, Message> 
                         p,
                         t,
                         Some(i + 1),
-                        app.library.liked_tracks.clone(),
+                        || app.library.liked_tracks.clone(),
                         i,
                     ));
                 }
                 content = content.push(container(list).padding(10).style(list_panel(p, 14.0)));
             }
         }
+        LibraryTab::Downloads => content = content.push(extras::downloads_tab(app, p)),
         LibraryTab::Albums => {
             if app.library.saved_albums.is_empty() {
                 content = content.push(
@@ -1307,7 +1320,7 @@ fn library_view<'a>(app: &'a TunerApp, p: TunerPalette) -> Element<'a, Message> 
                         .color(p.text_muted),
                 );
             } else {
-                let tracks: Vec<Track> = app.library.history.iter().map(|h| h.track.clone()).collect();
+                let tracks = || app.library.history.iter().map(|h| h.track.clone()).collect();
                 let mut list = column![].spacing(4);
                 for (i, entry) in app.library.history.iter().take(60).enumerate() {
                     list = list.push(track_row(
@@ -1315,7 +1328,7 @@ fn library_view<'a>(app: &'a TunerApp, p: TunerPalette) -> Element<'a, Message> 
                         p,
                         &entry.track,
                         Some(i + 1),
-                        tracks.clone(),
+                        tracks,
                         i,
                     ));
                 }
@@ -1339,12 +1352,15 @@ fn library_view<'a>(app: &'a TunerApp, p: TunerPalette) -> Element<'a, Message> 
             let top = app.library.top_played(15);
             if !top.is_empty() {
                 content = content.push(section_heading("Most Played Tracks", p));
-                let tracks: Vec<Track> = top.iter().map(|t| t.track.clone()).collect();
+                let tracks = || {
+                    let top = app.library.top_played(15);
+                    top.iter().map(|t| t.track.clone()).collect()
+                };
                 let mut list = column![].spacing(6);
                 for (i, item) in top.iter().enumerate() {
                     list = list.push(
                         row![
-                            track_row(app, p, &item.track, Some(i + 1), tracks.clone(), i),
+                            track_row(app, p, &item.track, Some(i + 1), tracks, i),
                             container(
                                 text(format!("{} plays", item.play_count)).font(p.font)
                                     .size(11)
@@ -1361,7 +1377,7 @@ fn library_view<'a>(app: &'a TunerApp, p: TunerPalette) -> Element<'a, Message> 
             }
         }
         LibraryTab::Account => {
-            if app.settings.ytm_cookie.trim().is_empty() {
+            if !app.has_credentials() {
                 content = content.push(
                     container(
                         column![
@@ -1403,7 +1419,7 @@ fn library_view<'a>(app: &'a TunerApp, p: TunerPalette) -> Element<'a, Message> 
                             p,
                             t,
                             Some(i + 1),
-                            acct.liked_tracks.clone(),
+                            || acct.liked_tracks.clone(),
                             i,
                         ));
                     }
@@ -1442,7 +1458,7 @@ fn library_view<'a>(app: &'a TunerApp, p: TunerPalette) -> Element<'a, Message> 
                             p,
                             t,
                             Some(i + 1),
-                            acct.history.clone(),
+                            || acct.history.clone(),
                             i,
                         ));
                     }
@@ -1599,12 +1615,11 @@ fn format_collection_duration(tracks: &[Track]) -> String {
 }
 
 fn matches_collection_filter(track: &Track, query: &str) -> bool {
-    let q = query.trim().to_ascii_lowercase();
+    let q = query.trim().to_lowercase();
     if q.is_empty() {
         return true;
     }
-    track.title.to_ascii_lowercase().contains(&q)
-        || track.artist_line().to_ascii_lowercase().contains(&q)
+    track.title.to_lowercase().contains(&q) || track.artist_line().to_lowercase().contains(&q)
 }
 
 fn album_detail_view<'a>(app: &'a TunerApp, p: TunerPalette) -> Element<'a, Message> {
@@ -1713,6 +1728,7 @@ fn album_detail_view<'a>(app: &'a TunerApp, p: TunerPalette) -> Element<'a, Mess
             )
             .padding([9, 13])
             .style(hero_glass_button(p, false, 999.0)),
+        extras::download_all_button(&album.tracks, p),
         space::horizontal(),
         text_input("Search in album", &app.collection_filter).font(p.font)
             .on_input(Message::CollectionFilterChanged)
@@ -1755,7 +1771,7 @@ fn album_detail_view<'a>(app: &'a TunerApp, p: TunerPalette) -> Element<'a, Mess
     let mut tracks_col = column![].spacing(4);
     for (i, t) in album.tracks.iter().enumerate() {
         if matches_collection_filter(t, &app.collection_filter) {
-            tracks_col = tracks_col.push(track_row(app, p, t, Some(i + 1), album.tracks.clone(), i));
+            tracks_col = tracks_col.push(track_row(app, p, t, Some(i + 1), || album.tracks.clone(), i));
         }
     }
     content = content.push(container(tracks_col).padding(10).style(list_panel(p, 14.0)));
@@ -1864,7 +1880,7 @@ fn artist_detail_view<'a>(app: &'a TunerApp, p: TunerPalette) -> Element<'a, Mes
                 p,
                 t,
                 Some(i + 1),
-                artist.top_tracks.clone(),
+                || artist.top_tracks.clone(),
                 i,
             ));
         }
@@ -1984,6 +2000,7 @@ fn playlist_detail_view<'a>(app: &'a TunerApp, p: TunerPalette) -> Element<'a, M
             .on_press_maybe((!pl.tracks.is_empty()).then(|| Message::ShuffleList(pl.tracks.clone())))
             .padding([9, 13])
             .style(hero_glass_button(p, false, 999.0)),
+        extras::download_all_button(&pl.tracks, p),
         space::horizontal(),
         text_input("Search in playlist", &app.collection_filter).font(p.font)
             .on_input(Message::CollectionFilterChanged)
@@ -2059,14 +2076,14 @@ fn playlist_detail_view<'a>(app: &'a TunerApp, p: TunerPalette) -> Element<'a, M
             );
             list = list.push(
                 row![
-                    track_row(app, p, t, Some(i + 1), pl.tracks.clone(), i),
+                    track_row(app, p, t, Some(i + 1), || pl.tracks.clone(), i),
                     extra,
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center),
             );
         } else {
-            list = list.push(track_row(app, p, t, Some(i + 1), pl.tracks.clone(), i));
+            list = list.push(track_row(app, p, t, Some(i + 1), || pl.tracks.clone(), i));
         }
     }
     content = content.push(container(list).padding(10).style(list_panel(p, 14.0)));
@@ -2151,7 +2168,7 @@ fn settings_view<'a>(app: &'a TunerApp, p: TunerPalette) -> Element<'a, Message>
         "PL".to_string(),
     ];
 
-    let (audio_mb, covers_mb, lyrics_mb) = app.cache_summary_mb();
+    let (audio_mb, covers_mb, lyrics_mb) = app.cache_usage_mb;
 
     let audio_section = container(
         column![
@@ -2217,7 +2234,7 @@ fn settings_view<'a>(app: &'a TunerApp, p: TunerPalette) -> Element<'a, Message>
             ),
             setting_row(
                 "Autoplay Radio",
-                "Automatically queue similar tracks when the queue finishes",
+                "Keep playing YouTube Music recommendations based on your whole queue when it ends",
                 animated_toggler(
                     app.settings.autoplay_radio,
                     app.toggle_anims[ToggleKey::AutoplayRadio as usize],
@@ -2292,6 +2309,7 @@ fn settings_view<'a>(app: &'a TunerApp, p: TunerPalette) -> Element<'a, Message>
                 ),
                 p,
             ),
+            extras::lyrics_extras_rows(app, p),
             setting_row(
                 "Lyrics Font Size",
                 &format!("{} px", app.settings.lyrics_font_size),
@@ -2327,6 +2345,17 @@ fn settings_view<'a>(app: &'a TunerApp, p: TunerPalette) -> Element<'a, Message>
                 .style(dark_pick_list(p))
                 .menu_style(dark_pick_list_menu(p))
                 .into(),
+                p,
+            ),
+            setting_row(
+                "Gradient From Album Cover",
+                "Color the gradient after the cover of the song that's playing instead of your accent color",
+                animated_toggler(
+                    app.settings.gradient_from_cover,
+                    app.toggle_anims[ToggleKey::GradientFromCover as usize],
+                    p,
+                    Message::ToggleGradientFromCover,
+                ),
                 p,
             ),
             setting_row(
@@ -2585,8 +2614,10 @@ fn settings_view<'a>(app: &'a TunerApp, p: TunerPalette) -> Element<'a, Message>
             })
             .color(p.text_primary),
         audio_section,
+        extras::everyday_section(app, p),
         lyrics_section,
         appearance_section,
+        extras::lastfm_section(app, p),
         account_storage_section,
     ]
     .spacing(16)
@@ -2797,6 +2828,13 @@ fn queue_drawer<'a>(app: &'a TunerApp, p: TunerPalette) -> Element<'a, Message> 
     .spacing(6)
     .align_y(Alignment::Center);
 
+    let sleep_row = row![
+        text(extras::sleep_label(app)).font(p.font).size(12).color(p.text_secondary),
+        space::horizontal(),
+        extras::sleep_picker(app, p),
+    ]
+    .align_y(Alignment::Center);
+
     let mut list = column![].spacing(4);
     if app.queue.is_empty() {
         list = list.push(
@@ -2846,7 +2884,7 @@ fn queue_drawer<'a>(app: &'a TunerApp, p: TunerPalette) -> Element<'a, Message> 
                 .spacing(10)
                 .align_y(Alignment::Center),
             )
-            .on_press(Message::PlayListAt {
+            .on_press_with(move || Message::PlayListAt {
                 tracks: app.queue.clone(),
                 index: i,
             })
@@ -2865,6 +2903,7 @@ fn queue_drawer<'a>(app: &'a TunerApp, p: TunerPalette) -> Element<'a, Message> 
     container(
         column![
             header,
+            sleep_row,
             rule::horizontal(1),
             scrollable(list)
                 .height(Length::Fill)
@@ -2956,7 +2995,7 @@ fn cinema_view<'a>(app: &'a TunerApp, p: TunerPalette) -> Element<'a, Message> {
     .align_y(Alignment::Center);
 
     let left_column: Element<'a, Message> = if let Some(track) = &app.current_track {
-        let liked = app.library.is_liked(&track.id);
+        let liked = app.is_liked(&track.id);
         let artist_btn: Element<'a, Message> = match track.artists.first().and_then(|a| a.id.clone()) {
             Some(aid) => button(
                 text(track.artist_line()).font(p.font)
@@ -3182,8 +3221,8 @@ fn cinema_view<'a>(app: &'a TunerApp, p: TunerPalette) -> Element<'a, Message> {
 
     if app.settings.ambient_backdrop {
         let backdrop = canvas(AmbientBackdrop {
-            primary: p.accent,
-            secondary: p.accent_secondary,
+            primary: p.glow,
+            secondary: p.glow_secondary,
             energy: app.smooth_energy,
             enabled: true,
         })
@@ -3197,6 +3236,10 @@ fn cinema_view<'a>(app: &'a TunerApp, p: TunerPalette) -> Element<'a, Message> {
     } else {
         stage.into()
     }
+}
+
+pub fn lyrics_line_id(line: usize) -> iced::widget::Id {
+    format!("lyrics_line_{line}").into()
 }
 
 fn lyrics_body<'a>(
@@ -3332,9 +3375,11 @@ fn lyrics_body<'a>(
                 .into()
         };
 
+        let elem = extras::with_line_extras(app, idx, elem, base_size, is_active, p);
+
         if is_synced {
             let start = line.start_ms;
-            col = col.push(
+            col = col.push(container(
                 button(elem)
                     .on_press(Message::SeekToMs(start))
                     .width(Length::Fill)
@@ -3358,7 +3403,7 @@ fn lyrics_body<'a>(
                         },
                         ..Default::default()
                     }),
-            );
+            ).id(lyrics_line_id(idx)));
         } else {
             col = col.push(container(elem).padding([2, 6]));
         }
@@ -3379,7 +3424,7 @@ fn lyrics_body<'a>(
 
 fn player_bar_view<'a>(app: &'a TunerApp, p: TunerPalette) -> Element<'a, Message> {
     let left_info: Element<'a, Message> = if let Some(track) = &app.current_track {
-        let liked = app.library.is_liked(&track.id);
+        let liked = app.is_liked(&track.id);
         let artist_btn: Element<'a, Message> = match track.artists.first().and_then(|a| a.id.clone()) {
             Some(aid) => button(text(track.artist_line()).font(p.font).size(12).color(p.text_secondary))
                 .on_press(Message::OpenArtist(aid))
@@ -3717,7 +3762,7 @@ pub fn popup_player_view<'a>(app: &'a TunerApp, p: TunerPalette) -> Element<'a, 
             track.title.clone(),
             track.artist_line(),
             track.thumbnail_url.as_deref(),
-            app.library.is_liked(&track.id),
+            app.is_liked(&track.id),
         )
     } else {
         (
@@ -3848,7 +3893,7 @@ pub fn add_to_playlist_modal<'a>(
     p: TunerPalette,
     track: &'a Track,
 ) -> Element<'a, Message> {
-    let mut items = column![].spacing(6);
+    let mut items = column![extras::account_playlist_buttons(app, p, track)].spacing(6);
     for pl in &app.library.playlists {
         items = items.push(
             button(
@@ -4009,7 +4054,7 @@ pub fn update_modal<'a>(
                 .on_press(Message::DismissUpdatePrompt)
                 .padding([8, 14])
                 .style(hero_glass_button(p, false, 8.0)),
-            button(text("Restart Tuner").font(p.font).size(12).color(p.accent_fg))
+            button(text(if crate::updater::is_packaged() { "Install Now" } else { "Restart Tuner" }).font(p.font).size(12).color(p.accent_fg))
                 .on_press(Message::RestartApp)
                 .padding([8, 16])
                 .style(accent_button(p, 8.0)),
@@ -4018,7 +4063,11 @@ pub fn update_modal<'a>(
         .into()
     } else if app.update_installing {
         row![
-            text("Downloading and compiling update…")
+            text(if crate::updater::is_packaged() {
+                "Downloading update…"
+            } else {
+                "Downloading and compiling update…"
+            })
                 .font(p.font)
                 .size(12)
                 .color(p.text_muted),
@@ -4050,7 +4099,7 @@ pub fn update_modal<'a>(
     let modal_box = container(body)
         .width(460)
         .padding(22)
-        .style(elevated_panel(p, 16.0));
+        .style(prompt_panel(p, 16.0));
 
     mouse_area(
         container(modal_box)
@@ -4125,31 +4174,30 @@ fn cover_box<'a>(
     }
 }
 
+/// `list_context` builds the queue to play from. It runs only when the row is
+/// clicked: cloning the whole list for every row on every frame is quadratic.
 fn track_row<'a>(
     app: &'a TunerApp,
     p: TunerPalette,
     track: &Track,
     index_label: Option<usize>,
-    list_context: Vec<Track>,
+    list_context: impl Fn() -> Vec<Track> + 'a,
     idx_in_list: usize,
 ) -> Element<'a, Message> {
-    track_row_inner(app, p, track, index_label, list_context, idx_in_list, None)
+    track_row_inner(app, p, track, index_label, move || Message::PlayListAt {
+        tracks: list_context(),
+        index: idx_in_list,
+    })
 }
 
 fn search_track_row<'a>(
     app: &'a TunerApp,
     p: TunerPalette,
-    track: &Track,
+    track: &'a Track,
 ) -> Element<'a, Message> {
-    track_row_inner(
-        app,
-        p,
-        track,
-        None,
-        Vec::new(),
-        0,
-        Some(Message::PlayTrackWithRadio(track.clone())),
-    )
+    track_row_inner(app, p, track, None, move || {
+        Message::PlayTrackWithRadio(track.clone())
+    })
 }
 
 fn track_row_inner<'a>(
@@ -4157,12 +4205,10 @@ fn track_row_inner<'a>(
     p: TunerPalette,
     track: &Track,
     index_label: Option<usize>,
-    list_context: Vec<Track>,
-    idx_in_list: usize,
-    on_play_override: Option<Message>,
+    on_play: impl Fn() -> Message + 'a,
 ) -> Element<'a, Message> {
     let is_curr = app.current_track.as_ref().map(|t| t.id.as_str()) == Some(track.id.as_str());
-    let liked = app.library.is_liked(&track.id);
+    let liked = app.is_liked(&track.id);
 
     let mut left = row![].spacing(12).align_y(Alignment::Center);
     if let Some(num) = index_label {
@@ -4244,13 +4290,8 @@ fn track_row_inner<'a>(
         .color(p.text_muted),
     );
 
-    let play_msg = on_play_override.unwrap_or(Message::PlayListAt {
-        tracks: list_context,
-        index: idx_in_list,
-    });
-
     let main_btn = button(left)
-        .on_press(play_msg)
+        .on_press_with(on_play)
         .width(Length::Fill)
         .padding([8, 10])
         .style(track_row_button(p, is_curr));
@@ -4284,6 +4325,7 @@ fn track_row_inner<'a>(
             .on_press(Message::OpenAddToPlaylist(track.clone()))
             .padding(6)
             .style(ghost_button(p, false)),
+        extras::download_track_button(app, p, track),
     ]
     .spacing(2)
     .align_y(Alignment::Center);
@@ -4299,7 +4341,7 @@ fn track_card<'a>(
     app: &'a TunerApp,
     p: TunerPalette,
     track: &Track,
-    list_context: Vec<Track>,
+    list_context: impl Fn() -> Vec<Track> + 'a,
     idx: usize,
 ) -> Element<'a, Message> {
     button(
@@ -4324,8 +4366,8 @@ fn track_card<'a>(
         .spacing(6)
         .width(150),
     )
-    .on_press(Message::PlayListAt {
-        tracks: list_context,
+    .on_press_with(move || Message::PlayListAt {
+        tracks: list_context(),
         index: idx,
     })
     .padding(8)

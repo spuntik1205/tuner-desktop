@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.spuntik1205.tuner</id>
+  <name>Tuner</name>
+  <summary>YouTube Music player with synced lyrics</summary>
+  <developer id="io.github.spuntik1205">
+    <name>Tuner contributors</name>
+  </developer>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <description>
+    <p>Tuner is a native desktop player for YouTube Music.</p>
+    <ul>
+      <li>Home feed, search, library, radio and local playlists</li>
+      <li>Synced lyrics, including word by word</li>
+      <li>Equalizer, crossfade and loudness normalization</li>
+      <li>Media keys and a pop-up mini player</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">tuner.desktop</launchable>
+  <provides>
+    <binary>tuner</binary>
+  </provides>
+  <url type="homepage">https://github.com/spuntik1205/tuner-desktop</url>
+  <url type="bugtracker">https://github.com/spuntik1205/tuner-desktop/issues</url>
+  <screenshots>
+    <screenshot type="default">
+      <image>https://raw.githubusercontent.com/spuntik1205/tuner-desktop/main/assets/main.png</image>
+    </screenshot>
+    <screenshot>
+      <image>https://raw.githubusercontent.com/spuntik1205/tuner-desktop/main/assets/main-gradient.png</image>
+    </screenshot>
+  </screenshots>
+  <content_rating type="oars-1.1"/>
+</component>

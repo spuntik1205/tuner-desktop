@@ -301,7 +301,7 @@ impl LyricsData {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StreamInfo {
     #[allow(dead_code)]
     pub track_id: String,
@@ -402,6 +402,39 @@ impl AccentMode {
 impl std::fmt::Display for AccentMode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.label())
+    }
+}
+
+/// What to show below each line of the lyrics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum LyricsExtraMode {
+    #[default]
+    Off,
+    Romanized,
+    Translated,
+    Both,
+}
+
+impl LyricsExtraMode {
+    pub const ALL: [Self; 4] = [Self::Off, Self::Romanized, Self::Translated, Self::Both];
+
+    pub fn romanized(self) -> bool {
+        matches!(self, Self::Romanized | Self::Both)
+    }
+
+    pub fn translated(self) -> bool {
+        matches!(self, Self::Translated | Self::Both)
+    }
+}
+
+impl std::fmt::Display for LyricsExtraMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Off => "Off",
+            Self::Romanized => "Romanization",
+            Self::Translated => "Translation",
+            Self::Both => "Both",
+        })
     }
 }
 
@@ -516,6 +549,8 @@ pub struct AppSettings {
     pub eq_preset: EqPreset,
     pub eq_gains: [f32; EQ_BANDS],
     pub ambient_backdrop: bool,
+    /// Colour gradients from the playing track's cover instead of the accent.
+    pub gradient_from_cover: bool,
     pub visualizer_enabled: bool,
     pub sidebar_compact: bool,
     pub max_audio_cache_mb: u32,
@@ -524,6 +559,21 @@ pub struct AppSettings {
     pub update_remind_after_ts: Option<i64>,
     pub discord_rpc_enabled: bool,
     pub discord_client_id: String,
+    /// Keep playing when the main window is closed.
+    pub close_to_background: bool,
+    pub background_hint_shown: bool,
+    pub start_with_system: bool,
+    pub notify_track_change: bool,
+    /// Send likes to the YouTube Music account as well.
+    pub sync_likes: bool,
+    pub lyrics_extras: LyricsExtraMode,
+    pub lyrics_language: String,
+    pub lastfm_api_key: String,
+    pub lastfm_api_secret: String,
+    /// User name and session key.
+    pub lastfm_session: Option<(String, String)>,
+    /// Whether the first-start guide still has to be shown.
+    pub show_welcome: bool,
     pub ytm_cookie: String,
     pub ytm_oauth: Option<innertube_rs::OAuth2Tokens>,
 }
@@ -549,6 +599,7 @@ impl Default for AppSettings {
             eq_preset: EqPreset::Flat,
             eq_gains: [0.0; EQ_BANDS],
             ambient_backdrop: true,
+            gradient_from_cover: false,
             visualizer_enabled: true,
             sidebar_compact: true,
             max_audio_cache_mb: 512,
@@ -559,6 +610,17 @@ impl Default for AppSettings {
             discord_client_id: option_env!("TUNER_DISCORD_CLIENT_ID")
                 .unwrap_or("")
                 .to_string(),
+            close_to_background: false,
+            background_hint_shown: false,
+            start_with_system: false,
+            notify_track_change: false,
+            sync_likes: true,
+            lyrics_extras: LyricsExtraMode::Off,
+            lyrics_language: "en".to_string(),
+            lastfm_api_key: String::new(),
+            lastfm_api_secret: String::new(),
+            lastfm_session: None,
+            show_welcome: false,
             ytm_cookie: String::new(),
             ytm_oauth: None,
         }
@@ -708,6 +770,15 @@ pub const BUILD_VERSION: &str = match option_env!("TUNER_BUILD_VERSION") {
 pub struct UpdateInfo {
     pub version: String,
     pub url: String,
+    /// The installer for this system, if the release has one.
+    pub asset: Option<ReleaseAsset>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseAsset {
+    pub name: String,
+    pub url: String,
+    pub sha256: String,
 }
 
 pub fn parse_semver_triplet(raw: &str) -> Option<(u64, u64, u64)> {

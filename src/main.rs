@@ -1,12 +1,23 @@
+// Release builds on Windows must not open a console window next to the app.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod app;
 mod audio;
 mod auth_window;
+mod desktop;
 mod discord_rpc;
+mod downloads;
+mod instance;
+mod lastfm;
 mod lyrics;
 mod media_keys;
 mod model;
+mod session;
 mod storage;
+mod translate;
+mod tray;
 mod ui;
+mod updater;
 mod ytm;
 
 use app::TunerApp;
@@ -29,6 +40,8 @@ pub fn main_window_settings() -> window::Settings {
         decorations: !cfg!(target_os = "linux"),
         transparent: cfg!(target_os = "linux"),
         icon: load_app_icon(),
+        // Closing the window may only hide it; see `close_main_window`.
+        exit_on_close_request: false,
         ..Default::default()
     };
     #[cfg(target_os = "linux")]
@@ -81,7 +94,13 @@ fn main() -> iced::Result {
         )
         .init();
 
-    let initial_settings = storage::load_settings(&storage::AppPaths::detect());
+    let paths = storage::AppPaths::detect();
+    if !instance::acquire(&paths.cache_dir) {
+        // Another copy is running and now shows its window.
+        return Ok(());
+    }
+
+    let initial_settings = storage::load_settings(&paths);
     let initial_font = ui::theme::resolve_ui_font(&initial_settings.ui_font);
 
     iced::daemon(TunerApp::boot, TunerApp::update, TunerApp::view)

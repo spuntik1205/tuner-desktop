@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Tuner
+GenericName=Music Player
+Comment=YouTube Music player with synced lyrics
+Exec=tuner
+Icon=tuner
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+Keywords=music;youtube;lyrics;radio;
+StartupWMClass=tuner
